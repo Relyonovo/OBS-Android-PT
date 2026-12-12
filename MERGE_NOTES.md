@@ -54,7 +54,7 @@
 
 - `pull_request` 事件使用仓库内 `scripts/signing/debug.keystore` 签名，产物可直接安装，用于验证。
 - `workflow_dispatch` 勾选签名时需要四个 Secrets：`ANDROID_KEYSTORE_BASE64`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASSWORD`；未配置时仅产出未签名 APK，不可安装。
-- 单次构建超时上限 90 分钟，依赖与 ccache 有缓存。
+- 单次构建超时上限由 90 分钟放宽至 240 分钟：本仓库无历史缓存，首次构建需从源码编译 FFmpeg 等第三方依赖，90 分钟不足以完成。缓存命中后的增量构建约 30 至 50 分钟。
 
 本地编译需要 Linux 主机、Android NDK、Qt for Android 与 Android SDK，未在移动设备上验证。
 
