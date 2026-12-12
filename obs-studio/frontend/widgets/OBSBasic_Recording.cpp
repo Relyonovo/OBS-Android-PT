@@ -259,6 +259,12 @@ void OBSBasic::StartRecording()
 	}
 }
 
+/* Ported from OBS-PT (Sakyvo/OBS-PT): hardware encoder teardown may never
+ * drain its queue, leaving the frontend stuck in the "stopping" state with no
+ * way back except killing the app. Force the output closed once the stop
+ * handshake exceeds this budget. */
+static constexpr int RECORDING_STOP_WATCHDOG_MS = 30000;
+
 void OBSBasic::RecordStopping()
 {
 	emit RecordingStopping();
@@ -268,6 +274,21 @@ void OBSBasic::RecordStopping()
 	}
 
 	recordingStopping = true;
+
+	if (!recordingStopTimer) {
+		recordingStopTimer = new QTimer(this);
+		recordingStopTimer->setSingleShot(true);
+		connect(recordingStopTimer, &QTimer::timeout, this, [this]() {
+			if (!recordingStopping || !outputHandler || !outputHandler->RecordingActive())
+				return;
+
+			blog(LOG_WARNING, "[OBS] recording stop exceeded %d ms; forcing stop",
+			     (int)RECORDING_STOP_WATCHDOG_MS);
+			outputHandler->StopRecording(true);
+		});
+	}
+	recordingStopTimer->start(RECORDING_STOP_WATCHDOG_MS);
+
 	OnEvent(OBS_FRONTEND_EVENT_RECORDING_STOPPING);
 }
 
@@ -342,6 +363,9 @@ void OBSBasic::RecordingStart()
 
 void OBSBasic::RecordingStop(int code, QString last_error)
 {
+	if (recordingStopTimer)
+		recordingStopTimer->stop();
+
 	ui->statusbar->RecordingStopped();
 	emit RecordingStopped();
 

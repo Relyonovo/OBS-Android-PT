@@ -1110,6 +1110,7 @@ public:
 	 */
 private:
 	QPointer<QTimer> diskFullTimer;
+	QPointer<QTimer> recordingStopTimer;
 	bool recordingStopping = false;
 	bool recordingStarted = false;
 	bool isRecordingPausable = false;
