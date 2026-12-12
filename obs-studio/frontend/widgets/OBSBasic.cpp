@@ -1018,13 +1018,23 @@ void OBSBasic::InitBasicConfigDefaults2()
 		OBSAndroidAvcAvailable(uint32_t(config_get_uint(activeConfiguration, "Video", "OutputCX")),
 				       uint32_t(config_get_uint(activeConfiguration, "Video", "OutputCY")), fpsNum, fpsDen);
 	const char *defaultEncoder = useAndroid ? SIMPLE_ENCODER_ANDROID_MEDIACODEC : SIMPLE_ENCODER_X264;
+
+	/* Ported preference from OBS-PT: recording follows the hardware HEVC
+	 * encoder when the device has one, streaming stays on H.264 for
+	 * compatibility with the services. */
+	const bool useAndroidHevc =
+		useAndroid && EncoderAvailable("android_mediacodec_hevc") &&
+		OBSAndroidCbrEncoderAvailable(SIMPLE_ENCODER_ANDROID_MEDIACODEC_HEVC);
+	const char *defaultRecEncoder = useAndroidHevc ? SIMPLE_ENCODER_ANDROID_MEDIACODEC_HEVC : defaultEncoder;
+
 	config_set_default_string(activeConfiguration, "AdvOut", "Encoder",
 				  useAndroid ? "android_mediacodec_h264" : "obs_x264");
 #else
 	const char *defaultEncoder = useNV ? SIMPLE_ENCODER_NVENC : SIMPLE_ENCODER_X264;
+	const char *defaultRecEncoder = defaultEncoder;
 #endif
 	config_set_default_string(activeConfiguration, "SimpleOutput", "StreamEncoder", defaultEncoder);
-	config_set_default_string(activeConfiguration, "SimpleOutput", "RecEncoder", defaultEncoder);
+	config_set_default_string(activeConfiguration, "SimpleOutput", "RecEncoder", defaultRecEncoder);
 
 	const char *aac_default = "ffmpeg_aac";
 	if (EncoderAvailable("CoreAudio_AAC")) {
