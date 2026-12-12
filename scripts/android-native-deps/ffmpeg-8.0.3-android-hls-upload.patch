@@ -1,0 +1,115 @@
+--- a/libavformat/http.c
++++ b/libavformat/http.c
+@@ -97,6 +97,7 @@
+     int chunked_post;
+     /* A flag which indicates if the end of chunked encoding has been sent. */
+     int end_chunked_post;
++    int verify_upload;
+     /* A flag which indicates we have finished to read POST reply. */
+     int end_header;
+     /* A flag which indicates if we use persistent connections. */
+@@ -156,6 +157,7 @@
+ 
+ static const AVOption options[] = {
+     { "seekable", "control seekability of connection", OFFSET(seekable), AV_OPT_TYPE_BOOL, { .i64 = -1 }, -1, 1, D },
++    { "verify_upload", "Check the final HTTP response for a streamed upload", OFFSET(verify_upload), AV_OPT_TYPE_BOOL, { .i64 = 0 }, 0, 1, E },
+     { "chunked_post", "use chunked transfer-encoding for posts", OFFSET(chunked_post), AV_OPT_TYPE_BOOL, { .i64 = 1 }, 0, 1, E },
+     { "http_proxy", "set HTTP proxy to tunnel through", OFFSET(http_proxy), AV_OPT_TYPE_STRING, { .str = NULL }, 0, 0, D | E },
+     { "headers", "set custom HTTP headers, can override built in default headers", OFFSET(headers), AV_OPT_TYPE_STRING, { .str = NULL }, 0, 0, D | E },
+@@ -1954,6 +1956,16 @@
+         ((flags & AVIO_FLAG_READ) && s->chunked_post && s->listen)) {
+         ret = ffurl_write(s->hd, footer, sizeof(footer) - 1);
+         ret = ret > 0 ? 0 : ret;
++        s->end_chunked_post = 1;
++        if (ret >= 0 && s->verify_upload && !s->listen && !(flags & AVIO_FLAG_READ)) {
++            do {
++                s->line_count = 0;
++                ret = http_read_header(h);
++            } while (ret >= 0 && s->http_code >= 100 && s->http_code < 200);
++            if (ret >= 0 && (s->http_code < 200 || s->http_code >= 300))
++                ret = ff_http_averror(s->http_code, AVERROR(EIO));
++            return ret;
++        }
+         /* flush the receive buffer when it is write only mode */
+         if (!(flags & AVIO_FLAG_READ)) {
+             char buf[1024];
+@@ -1966,7 +1978,6 @@
+                 ret = read_ret;
+             }
+         }
+-        s->end_chunked_post = 1;
+     }
+ 
+     return ret;
+--- a/libavformat/hlsenc.c
++++ b/libavformat/hlsenc.c
+@@ -317,7 +317,7 @@
+     if (!*pb)
+         return ret;
+     if (!http_base_proto || !hls->http_persistent || hls->key_info_file || hls->encrypt) {
+-        ff_format_io_close(s, pb);
++        ret = ff_format_io_close(s, pb);
+ #if CONFIG_HTTP_PROTOCOL
+     } else {
+         URLContext *http_url_context = ffio_geturlcontext(*pb);
+@@ -1625,7 +1625,7 @@
+     HLSContext *hls = s->priv_data;
+     HLSSegment *en;
+     int target_duration = 0;
+-    int ret = 0;
++    int ret = 0, close_ret;
+     char temp_filename[MAX_URL_SIZE];
+     char temp_vtt_filename[MAX_URL_SIZE];
+     int64_t sequence = FFMAX(hls->start_sequence, vs->sequence - vs->nb_entries);
+@@ -1747,10 +1747,9 @@
+ 
+ fail:
+     av_dict_free(&options);
+-    ret = hlsenc_io_close(s, byterange_mode ? &hls->m3u8_out : &vs->out, temp_filename);
+-    if (ret < 0) {
+-        return ret;
+-    }
++    close_ret = hlsenc_io_close(s, byterange_mode ? &hls->m3u8_out : &vs->out, temp_filename);
++    if (ret < 0 || close_ret < 0)
++        return ret < 0 ? ret : close_ret;
+     hlsenc_io_close(s, &hls->sub_m3u8_out, vs->vtt_m3u8_name);
+     if (use_temp_file) {
+         ff_rename(temp_filename, vs->m3u8_name, s);
+@@ -2825,7 +2824,7 @@
+     const char *proto = NULL;
+     int use_temp_file = 0;
+     int i;
+-    int ret = 0;
++    int ret = 0, first_error = 0;
+     VariantStream *vs = NULL;
+     AVDictionary *options = NULL;
+     int range_length, byterange_mode;
+@@ -2910,6 +2909,8 @@
+             hlsenc_io_close(s, &vs->out_single_file, vs->basename);
+         }
+ failed:
++        if (ret < 0 && !first_error)
++            first_error = ret;
+         av_freep(&vs->temp_buffer);
+         av_dict_free(&options);
+         av_freep(&filename);
+@@ -2945,14 +2946,16 @@
+         if (ret < 0) {
+             av_log(s, AV_LOG_WARNING, "upload playlist failed, will retry with a new http session.\n");
+             ff_format_io_close(s, &vs->out);
+-            hls_window(s, 1, vs);
+-        }
++            ret = hls_window(s, 1, vs);
++        }
++        if (ret < 0 && !first_error)
++            first_error = ret;
+         ffio_free_dyn_buf(&oc->pb);
+ 
+         av_free(old_filename);
+     }
+ 
+-    return 0;
++    return hls->ignore_io_errors ? 0 : first_error;
+ }
+ 
+ 

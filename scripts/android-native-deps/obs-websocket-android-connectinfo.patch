@@ -1,0 +1,41 @@
+diff --git a/src/forms/ConnectInfo.cpp b/src/forms/ConnectInfo.cpp
+index 06507a6..8e4996d 100644
+--- a/src/forms/ConnectInfo.cpp
++++ b/src/forms/ConnectInfo.cpp
+@@ -61,21 +61,27 @@ void ConnectInfo::RefreshData()
+ 	QString serverPort = QString::number(conf->ServerPort);
+ 	ui->serverPortLineEdit->setText(serverPort);
+ 
+-	QString serverPassword;
++	QString rawPassword;
++	QString displayPassword;
+ 	if (conf->AuthRequired) {
+ 		ui->copyServerPasswordButton->setEnabled(true);
+-		serverPassword = QUrl::toPercentEncoding(QString::fromStdString(conf->ServerPassword));
++		rawPassword = QString::fromStdString(conf->ServerPassword);
++		displayPassword = rawPassword;
+ 	} else {
+ 		ui->copyServerPasswordButton->setEnabled(false);
+-		serverPassword = obs_module_text("OBSWebSocket.ConnectInfo.ServerPasswordPlaceholderText");
++		displayPassword = obs_module_text("OBSWebSocket.ConnectInfo.ServerPasswordPlaceholderText");
+ 	}
+-	ui->serverPasswordLineEdit->setText(serverPassword);
++	ui->serverPasswordLineEdit->setText(displayPassword);
+ 
+-	QString connectString;
+-	if (conf->AuthRequired)
+-		connectString = QString("obsws://%1:%2/%3").arg(serverIp).arg(serverPort).arg(serverPassword);
+-	else
+-		connectString = QString("obsws://%1:%2").arg(serverIp).arg(serverPort);
++	QUrl connectUrl;
++	connectUrl.setScheme(QStringLiteral("obsws"));
++	connectUrl.setHost(serverIp);
++	connectUrl.setPort(conf->ServerPort);
++	QString connectString = connectUrl.toString(QUrl::FullyEncoded);
++	if (conf->AuthRequired) {
++		connectString += QLatin1Char('/');
++		connectString += QString::fromUtf8(QUrl::toPercentEncoding(rawPassword));
++	}
+ 	DrawQr(connectString);
+ }
+ 

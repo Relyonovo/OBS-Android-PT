@@ -1,0 +1,473 @@
+--- a/src/plugins/platforms/android/androidjniinput.cpp
++++ b/src/plugins/platforms/android/androidjniinput.cpp
+@@ -944,7 +944,7 @@ namespace QtAndroidInput
+         qCDebug(lcQpaInputMethods) << "@@@ handleLocationChanged" << id << x << y;
+         QAndroidInputContext *inputContext = QAndroidInputContext::androidInputContext();
+         if (inputContext && qGuiApp)
+-            QMetaObject::invokeMethod(inputContext, "handleLocationChanged", Qt::BlockingQueuedConnection,
++            QMetaObject::invokeMethod(inputContext, "handleLocationChanged", Qt::QueuedConnection,
+                                       Q_ARG(int, id), Q_ARG(int, x), Q_ARG(int, y));
+ 
+     }
+--- a/src/plugins/platforms/android/qandroidinputcontext.cpp
++++ b/src/plugins/platforms/android/qandroidinputcontext.cpp
+@@ -21,6 +21,7 @@
+ #include <qguiapplication.h>
+ #include <qinputmethod.h>
+ #include <qsharedpointer.h>
++#include <QtCore/qsemaphore.h>
+ #if QT_CONFIG(accessibility)
+ #include <qaccessible.h>
+ #endif
+@@ -28,6 +29,11 @@
+ #include <qwindow.h>
+ #include <qpa/qplatformwindow.h>
+ 
++#include <atomic>
++#include <cstdint>
++#include <memory>
++#include <mutex>
++
+ QT_BEGIN_NAMESPACE
+ 
+ using namespace Qt::StringLiterals;
+@@ -72,13 +78,96 @@ static jfieldID m_selectionStartFieldID = 0;
+ static jfieldID m_startOffsetFieldID = 0;
+ static jfieldID m_textFieldID = 0;
+ 
+-static void runOnQtThread(const std::function<void()> &func)
++static std::atomic<uint64_t> m_inputGeneration{1};
++
++// Do not hold AndroidDeadlockProtector across a blocking Qt call: if Qt is
++// simultaneously creating an EGL window surface, eglSurface() needs the
++// Android UI thread and calls qFatal() when AndroidDeadlockProtector is held.
++// Mutating/paired IME commands are queued asynchronously in strict FIFO order
++// (never dropped on timeout) and fenced by m_inputGeneration across focus resets.
++static jboolean postEditToQtThread(std::function<void()> func)
+ {
+-    QtAndroidPrivate::AndroidDeadlockProtector protector(
+-        u"QAndroidInputContext::runOnQtThread()"_s);
+-    if (!protector.acquire())
+-        return;
+-    QMetaObject::invokeMethod(m_androidInputContext, "safeCall", Qt::BlockingQueuedConnection, Q_ARG(std::function<void()>, func));
++    if (!m_androidInputContext)
++        return JNI_FALSE;
++
++    if (QtAndroid::blockEventLoopsWhenSuspended()
++            && QGuiApplication::applicationState() == Qt::ApplicationSuspended)
++        return JNI_FALSE;
++
++    if (m_androidInputContext->thread() == QThread::currentThread()) {
++        func();
++        return JNI_TRUE;
++    }
++
++    const uint64_t gen = m_inputGeneration.load(std::memory_order_acquire);
++    const bool queued = QMetaObject::invokeMethod(
++            m_androidInputContext,
++            [gen, fn = std::move(func)] {
++                if (m_inputGeneration.load(std::memory_order_acquire) != gen)
++                    return;
++                fn();
++            },
++            Qt::QueuedConnection);
++    return queued ? JNI_TRUE : JNI_FALSE;
++}
++
++// State queries are queued onto the same Qt thread queue (strictly after prior
++// edits) with a bounded 50 ms wait and heap-backed state so a timeout never
++// touches a returned JNI stack frame or blocks the Android UI thread forever.
++template <typename T, typename Fn>
++static T runQueryOnQtThread(T fallback, Fn &&func)
++{
++    if (!m_androidInputContext)
++        return fallback;
++
++    if (QtAndroid::blockEventLoopsWhenSuspended()
++            && QGuiApplication::applicationState() == Qt::ApplicationSuspended)
++        return fallback;
++
++    if (m_androidInputContext->thread() == QThread::currentThread())
++        return func();
++
++    struct QueryState {
++        std::mutex mutex;
++        QSemaphore done;
++        bool cancelled = false;
++        T result;
++        std::function<T()> fn;
++        QueryState(T init, std::function<T()> f) : result(std::move(init)), fn(std::move(f)) {}
++    };
++
++    auto state = std::make_shared<QueryState>(fallback, std::forward<Fn>(func));
++    if (!QMetaObject::invokeMethod(
++                m_androidInputContext,
++                [state] {
++                    {
++                        std::lock_guard lock(state->mutex);
++                        if (state->cancelled)
++                            return;
++                    }
++                    T value = state->fn();
++                    {
++                        std::lock_guard lock(state->mutex);
++                        if (!state->cancelled)
++                            state->result = std::move(value);
++                    }
++                    state->done.release();
++                },
++                Qt::QueuedConnection))
++        return fallback;
++
++    if (!state->done.tryAcquire(1, 50)) {
++        {
++            std::lock_guard lock(state->mutex);
++            state->cancelled = true;
++        }
++        static std::atomic_flag loggedTimeout = ATOMIC_FLAG_INIT;
++        if (!loggedTimeout.test_and_set())
++            __android_log_print(ANDROID_LOG_WARN, "Qt IME", "IME call timed out waiting for Qt");
++        return fallback;
++    }
++
++    return std::move(state->result);
+ }
+ 
+ static bool hasValidFocusObject()
+@@ -102,9 +191,7 @@ static jboolean beginBatchEdit(JNIEnv */*env*/, jobject /*thiz*/)
+         return JNI_FALSE;
+ 
+     qCDebug(lcQpaInputMethods) << "@@@ BEGINBATCH";
+-    jboolean res = JNI_FALSE;
+-    runOnQtThread([&res]{res = m_androidInputContext->beginBatchEdit();});
+-    return res;
++    return postEditToQtThread([] { m_androidInputContext->beginBatchEdit(); });
+ }
+ 
+ static jboolean endBatchEdit(JNIEnv */*env*/, jobject /*thiz*/)
+@@ -113,10 +200,7 @@ static jboolean endBatchEdit(JNIEnv */*env*/, jobject /*thiz*/)
+         return JNI_FALSE;
+ 
+     qCDebug(lcQpaInputMethods) << "@@@ ENDBATCH";
+-
+-    jboolean res = JNI_FALSE;
+-    runOnQtThread([&res]{res = m_androidInputContext->endBatchEdit();});
+-    return res;
++    return postEditToQtThread([] { m_androidInputContext->endBatchEdit(); });
+ }
+ 
+ 
+@@ -131,9 +215,7 @@ static jboolean commitText(JNIEnv *env, jobject /*thiz*/, jstring text, jint new
+     env->ReleaseStringChars(text, jstr);
+ 
+     qCDebug(lcQpaInputMethods) << "@@@ COMMIT len:" << str.size() << newCursorPosition;
+-    jboolean res = JNI_FALSE;
+-    runOnQtThread([&]{res = m_androidInputContext->commitText(str, newCursorPosition);});
+-    return res;
++    return postEditToQtThread([str, newCursorPosition] { m_androidInputContext->commitText(str, newCursorPosition); });
+ }
+ 
+ static jboolean deleteSurroundingText(JNIEnv */*env*/, jobject /*thiz*/, jint leftLength, jint rightLength)
+@@ -142,9 +224,9 @@ static jboolean deleteSurroundingText(JNIEnv */*env*/, jobject /*thiz*/, jint le
+         return JNI_FALSE;
+ 
+     qCDebug(lcQpaInputMethods) << "@@@ DELETE" << leftLength << rightLength;
+-    jboolean res = JNI_FALSE;
+-    runOnQtThread([&]{res = m_androidInputContext->deleteSurroundingText(leftLength, rightLength);});
+-    return res;
++    return postEditToQtThread([leftLength, rightLength] {
++        m_androidInputContext->deleteSurroundingText(leftLength, rightLength);
++    });
+ }
+ 
+ static jboolean finishComposingText(JNIEnv */*env*/, jobject /*thiz*/)
+@@ -153,9 +235,7 @@ static jboolean finishComposingText(JNIEnv */*env*/, jobject /*thiz*/)
+         return JNI_FALSE;
+ 
+     qCDebug(lcQpaInputMethods) << "@@@ FINISH";
+-    jboolean res = JNI_FALSE;
+-    runOnQtThread([&]{res = m_androidInputContext->finishComposingText();});
+-    return res;
++    return postEditToQtThread([] { m_androidInputContext->finishComposingText(); });
+ }
+ 
+ static jboolean replaceText(JNIEnv *env, jobject /*thiz*/, jint start, jint end, jstring text, jint newCursorPosition)
+@@ -169,10 +249,9 @@ static jboolean replaceText(JNIEnv *env, jobject /*thiz*/, jint start, jint end,
+     env->ReleaseStringChars(text, jstr);
+ 
+     qCDebug(lcQpaInputMethods) << "@@@ REPLACE" << start << end << "len:" << str.size() << newCursorPosition;
+-    jboolean res = JNI_FALSE;
+-    runOnQtThread([&]{res = m_androidInputContext->replaceText(start, end, str, newCursorPosition);});
+-
+-    return res;
++    return postEditToQtThread([start, end, str, newCursorPosition] {
++        m_androidInputContext->replaceText(start, end, str, newCursorPosition);
++    });
+ }
+ 
+ static jint getCursorCapsMode(JNIEnv */*env*/, jobject /*thiz*/, jint reqModes)
+@@ -180,9 +259,9 @@ static jint getCursorCapsMode(JNIEnv */*env*/, jobject /*thiz*/, jint reqModes)
+     if (!hasValidFocusObject())
+         return 0;
+ 
+-    jint res = 0;
+-    runOnQtThread([&]{res = m_androidInputContext->getCursorCapsMode(reqModes);});
+-    return res;
++    return runQueryOnQtThread<jint>(0, [reqModes] {
++        return m_androidInputContext->getCursorCapsMode(reqModes);
++    });
+ }
+ 
+ static jobject getExtractedText(JNIEnv *env, jobject /*thiz*/, int hintMaxChars, int hintMaxLines, jint flags)
+@@ -190,8 +269,10 @@ static jobject getExtractedText(JNIEnv *env, jobject /*thiz*/, int hintMaxChars,
+     if (!hasValidFocusObject())
+         return 0;
+ 
+-    QAndroidInputContext::ExtractedText extractedText;
+-    runOnQtThread([&]{extractedText = m_androidInputContext->getExtractedText(hintMaxChars, hintMaxLines, flags);});
++    const QAndroidInputContext::ExtractedText extractedText = runQueryOnQtThread<QAndroidInputContext::ExtractedText>(
++            QAndroidInputContext::ExtractedText{}, [hintMaxChars, hintMaxLines, flags] {
++                return m_androidInputContext->getExtractedText(hintMaxChars, hintMaxLines, flags);
++            });
+ 
+     qCDebug(lcQpaInputMethods) << "@@@ GETEX" << hintMaxChars << hintMaxLines << QString::fromLatin1("0x") + QString::number(flags,16) << "textLen:" << extractedText.text.size() << "partOff:" << extractedText.partialStartOffset << extractedText.partialEndOffset << "sel:" << extractedText.selectionStart << extractedText.selectionEnd << "offset:" << extractedText.startOffset;
+ 
+@@ -214,8 +295,9 @@ static jstring getSelectedText(JNIEnv *env, jobject /*thiz*/, jint flags)
+     if (!hasValidFocusObject())
+         return 0;
+ 
+-    QString text;
+-    runOnQtThread([&]{text = m_androidInputContext->getSelectedText(flags);});
++    const QString text = runQueryOnQtThread<QString>(QString{}, [flags] {
++        return m_androidInputContext->getSelectedText(flags);
++    });
+     qCDebug(lcQpaInputMethods) << "@@@ GETSEL len:" << text.size();
+     if (text.isEmpty())
+         return 0;
+@@ -227,8 +309,9 @@ static jstring getTextAfterCursor(JNIEnv *env, jobject /*thiz*/, jint length, ji
+     if (!hasValidFocusObject())
+         return 0;
+ 
+-    QString text;
+-    runOnQtThread([&]{text = m_androidInputContext->getTextAfterCursor(length, flags);});
++    const QString text = runQueryOnQtThread<QString>(QString{}, [length, flags] {
++        return m_androidInputContext->getTextAfterCursor(length, flags);
++    });
+     qCDebug(lcQpaInputMethods) << "@@@ GETA" << length << "len:" << text.size();
+     return env->NewString(reinterpret_cast<const jchar *>(text.constData()), jsize(text.length()));
+ }
+@@ -238,8 +321,9 @@ static jstring getTextBeforeCursor(JNIEnv *env, jobject /*thiz*/, jint length, j
+     if (!hasValidFocusObject())
+         return 0;
+ 
+-    QString text;
+-    runOnQtThread([&]{text = m_androidInputContext->getTextBeforeCursor(length, flags);});
++    const QString text = runQueryOnQtThread<QString>(QString{}, [length, flags] {
++        return m_androidInputContext->getTextBeforeCursor(length, flags);
++    });
+     qCDebug(lcQpaInputMethods) << "@@@ GETB" << length << "len:" << text.size();
+     return env->NewString(reinterpret_cast<const jchar *>(text.constData()), jsize(text.length()));
+ }
+@@ -255,9 +339,7 @@ static jboolean setComposingText(JNIEnv *env, jobject /*thiz*/, jstring text, ji
+     env->ReleaseStringChars(text, jstr);
+ 
+     qCDebug(lcQpaInputMethods) << "@@@ SET len:" << str.size() << newCursorPosition;
+-    jboolean res = JNI_FALSE;
+-    runOnQtThread([&]{res = m_androidInputContext->setComposingText(str, newCursorPosition);});
+-    return res;
++    return postEditToQtThread([str, newCursorPosition] { m_androidInputContext->setComposingText(str, newCursorPosition); });
+ }
+ 
+ static jboolean setComposingRegion(JNIEnv */*env*/, jobject /*thiz*/, jint start, jint end)
+@@ -266,9 +348,7 @@ static jboolean setComposingRegion(JNIEnv */*env*/, jobject /*thiz*/, jint start
+         return JNI_FALSE;
+ 
+     qCDebug(lcQpaInputMethods) << "@@@ SETR" << start << end;
+-    jboolean res = JNI_FALSE;
+-    runOnQtThread([&]{res = m_androidInputContext->setComposingRegion(start, end);});
+-    return res;
++    return postEditToQtThread([start, end] { m_androidInputContext->setComposingRegion(start, end); });
+ }
+ 
+ 
+@@ -278,10 +358,7 @@ static jboolean setSelection(JNIEnv */*env*/, jobject /*thiz*/, jint start, jint
+         return JNI_FALSE;
+ 
+     qCDebug(lcQpaInputMethods) << "@@@ SETSEL" << start << end;
+-    jboolean res = JNI_FALSE;
+-    runOnQtThread([&]{res = m_androidInputContext->setSelection(start, end);});
+-    return res;
+-
++    return postEditToQtThread([start, end] { m_androidInputContext->setSelection(start, end); });
+ }
+ 
+ static jboolean selectAll(JNIEnv */*env*/, jobject /*thiz*/)
+@@ -290,9 +367,7 @@ static jboolean selectAll(JNIEnv */*env*/, jobject /*thiz*/)
+         return JNI_FALSE;
+ 
+     qCDebug(lcQpaInputMethods) << "@@@ SELALL";
+-    jboolean res = JNI_FALSE;
+-    runOnQtThread([&]{res = m_androidInputContext->selectAll();});
+-    return res;
++    return postEditToQtThread([] { m_androidInputContext->selectAll(); });
+ }
+ 
+ static jboolean cut(JNIEnv */*env*/, jobject /*thiz*/)
+@@ -301,9 +376,7 @@ static jboolean cut(JNIEnv */*env*/, jobject /*thiz*/)
+         return JNI_FALSE;
+ 
+     qCDebug(lcQpaInputMethods) << "@@@";
+-    jboolean res = JNI_FALSE;
+-    runOnQtThread([&]{res = m_androidInputContext->cut();});
+-    return res;
++    return postEditToQtThread([] { m_androidInputContext->cut(); });
+ }
+ 
+ static jboolean copy(JNIEnv */*env*/, jobject /*thiz*/)
+@@ -312,9 +385,7 @@ static jboolean copy(JNIEnv */*env*/, jobject /*thiz*/)
+         return JNI_FALSE;
+ 
+     qCDebug(lcQpaInputMethods) << "@@@";
+-    jboolean res = JNI_FALSE;
+-    runOnQtThread([&]{res = m_androidInputContext->copy();});
+-    return res;
++    return postEditToQtThread([] { m_androidInputContext->copy(); });
+ }
+ 
+ static jboolean copyURL(JNIEnv */*env*/, jobject /*thiz*/)
+@@ -323,9 +394,7 @@ static jboolean copyURL(JNIEnv */*env*/, jobject /*thiz*/)
+         return JNI_FALSE;
+ 
+     qCDebug(lcQpaInputMethods) << "@@@";
+-    jboolean res = JNI_FALSE;
+-    runOnQtThread([&]{res = m_androidInputContext->copyURL();});
+-    return res;
++    return postEditToQtThread([] { m_androidInputContext->copyURL(); });
+ }
+ 
+ static jboolean paste(JNIEnv */*env*/, jobject /*thiz*/)
+@@ -334,9 +403,7 @@ static jboolean paste(JNIEnv */*env*/, jobject /*thiz*/)
+         return JNI_FALSE;
+ 
+     qCDebug(lcQpaInputMethods) << "@@@ PASTE";
+-    jboolean res = JNI_FALSE;
+-    runOnQtThread([&]{res = m_androidInputContext->paste();});
+-    return res;
++    return postEditToQtThread([] { m_androidInputContext->paste(); });
+ }
+ 
+ static jboolean updateCursorPosition(JNIEnv */*env*/, jobject /*thiz*/)
+@@ -345,9 +412,7 @@ static jboolean updateCursorPosition(JNIEnv */*env*/, jobject /*thiz*/)
+         return JNI_FALSE;
+ 
+     qCDebug(lcQpaInputMethods) << "@@@ UPDATECURSORPOS";
+-
+-    runOnQtThread([&]{m_androidInputContext->updateCursorPosition();});
+-    return true;
++    return postEditToQtThread([] { m_androidInputContext->updateCursorPosition(); });
+ }
+ 
+ static void reportFullscreenMode(JNIEnv */*env*/, jobject /*thiz*/, jboolean enabled)
+@@ -355,7 +420,7 @@ static void reportFullscreenMode(JNIEnv */*env*/, jobject /*thiz*/, jboolean ena
+     if (!hasValidFocusObject())
+         return;
+ 
+-    runOnQtThread([&]{m_androidInputContext->reportFullscreenMode(enabled);});
++    postEditToQtThread([enabled] { m_androidInputContext->reportFullscreenMode(enabled); });
+ }
+ 
+ static jboolean fullscreenMode(JNIEnv */*env*/, jobject /*thiz*/)
+@@ -539,6 +604,7 @@ static inline int getBlockPosition(const QSharedPointer<QInputMethodQueryEvent>
+ 
+ void QAndroidInputContext::reset()
+ {
++    m_inputGeneration.fetch_add(1, std::memory_order_acq_rel);
+     focusObjectStopComposing();
+     clear();
+     m_batchEditNestingLevel = 0;
+@@ -1167,7 +1233,7 @@ jboolean QAndroidInputContext::beginBatchEdit()
+ 
+ jboolean QAndroidInputContext::endBatchEdit()
+ {
+-    if (--m_batchEditNestingLevel == 0) { //ending batch edit mode
++    if (m_batchEditNestingLevel > 0 && --m_batchEditNestingLevel == 0) { //ending batch edit mode
+         focusObjectStartComposing();
+         updateCursorPosition();
+ #if QT_CONFIG(accessibility)
+--- a/src/plugins/platforms/android/qandroidplatformdrag.cpp
++++ b/src/plugins/platforms/android/qandroidplatformdrag.cpp
+@@ -16,6 +16,7 @@
+ #include <QtCore/QMetaMethod>
+ #include <QtCore/QMimeData>
+ #include <QtCore/QThread>
++#include <QtCore/qsemaphore.h>
+ #include <QtCore/QUrl>
+ #include <QtCore/qcoreapplication_platform.h>
+ #include <QtCore/private/qjnihelpers_p.h>
+@@ -24,6 +25,9 @@
+ #include <QtGui/QPixmap>
+ #include <qpa/qwindowsysteminterface.h>
+ 
++#include <memory>
++#include <mutex>
++
+ QT_BEGIN_NAMESPACE
+ 
+ using namespace Qt::StringLiterals;
+@@ -210,17 +214,47 @@ bool QAndroidPlatformDrag::handleNativeDragEvent(jlong nativePointer, int viewId
+         return true;
+     }
+ 
+-    QtAndroidPrivate::AndroidDeadlockProtector protector(u"QAndroidPlatformDrag"_s);
+-    if (!protector.acquire()) {
+-        qCWarning(lcQpaDrag, "Skipping drag event delivery to avoid a UI/Qt thread deadlock.");
++    if (QtAndroid::blockEventLoopsWhenSuspended()
++            && QGuiApplication::applicationState() == Qt::ApplicationSuspended)
++        return false;
++
++    struct DragRequest {
++        std::mutex mutex;
++        QSemaphore done;
++        bool cancelled = false;
++        bool running = false;
++        bool accepted = false;
++    };
++    auto request = std::make_shared<DragRequest>();
++    if (!QMetaObject::invokeMethod(qApp, [request, onGuiThread] {
++            {
++                std::lock_guard lock(request->mutex);
++                if (request->cancelled)
++                    return;
++                request->running = true;
++            }
++            request->accepted = onGuiThread();
++            request->done.release();
++        }, Qt::QueuedConnection))
+         return false;
+-    }
+ 
+-    bool accepted = false;
+-    QMetaObject::invokeMethod(qApp, [&] {
+-        accepted = onGuiThread();
+-    }, Qt::BlockingQueuedConnection);
+-    return accepted;
++    if (!request->done.tryAcquire(1, 50)) {
++        bool waitUntilDone = false;
++        {
++            std::lock_guard lock(request->mutex);
++            if (request->running)
++                waitUntilDone = true;
++            else
++                request->cancelled = true;
++        }
++        if (waitUntilDone) {
++            request->done.acquire();
++        } else {
++            qCWarning(lcQpaDrag, "Drag event delivery timed out waiting for Qt.");
++            return false;
++        }
++    }
++    return request->accepted;
+ }
+ 
+ bool QAndroidPlatformDrag::deliverDragEvent(int viewId, int action, float x, float y,

@@ -1,0 +1,45 @@
+# 本地构建与取证缓存
+.qoder/
+build-fe-*/
+aqtinstall.log
+
+# 不上传的内容
+docs/*
+!docs/tutorial/
+releases/
+prebuilt/
+
+# 依赖的下载物与编译产物（由 deps-android/fetch.sh + build.sh 再生）
+deps-android/src/
+deps-android/prebuilt/
+
+# 二进制暂存/安装树（构建产物，构建脚本会再生）
+obs-studio/frontend/cmake/android/libs/
+obs-studio/frontend/cmake/android/assets/
+
+# 通用
+*.log
+.DS_Store
+
+# Developer machines, captures and credentials
+.codex/
+.codex-attachments/
+.idea/
+.vscode/
+build-tools/
+build-logs/
+device-debug/
+__pycache__/
+*.py[cod]
+*.apk
+*.apk.idsig
+*.aab
+.env
+.env.*
+!.env.example
+local.properties
+*.jks
+*.keystore
+!/scripts/signing/debug.keystore
+*.p12
+*.pfx

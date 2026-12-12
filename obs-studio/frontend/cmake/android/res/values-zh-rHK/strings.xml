@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">OBS Studio (Android)</string>
+    <string name="obs_keepalive_channel_name">OBS 輸出保活</string>
+    <string name="obs_keepalive_channel_description">在 OBS 串流或錄影期間維持前景運作。</string>
+    <string name="obs_keepalive_notification_title">OBS Studio 正在運作</string>
+    <string name="obs_keepalive_notification_text">狀態：%1$s —— 切換至背景也不會停止</string>
+    <string name="obs_keepalive_state_streaming_recording">串流與錄影中</string>
+    <string name="obs_keepalive_state_streaming_recording_paused">串流中 · 錄影已暫停</string>
+    <string name="obs_keepalive_state_streaming">串流中</string>
+    <string name="obs_keepalive_state_recording">錄影中</string>
+    <string name="obs_keepalive_state_recording_paused">錄影已暫停</string>
+    <string name="obs_keepalive_state_replay_buffer">重播緩衝執行中</string>
+    <string name="obs_keepalive_state_capturing">擷取中</string>
+    <string name="obs_keepalive_state_screen_capture">螢幕擷取中</string>
+    <string name="obs_keepalive_state_running">運作中</string>
+    <string name="obs_keepalive_state_idle">閒置</string>
+    <string name="obs_keepalive_action_start_stream">開始串流</string>
+    <string name="obs_keepalive_action_stop_stream">停止串流</string>
+    <string name="obs_keepalive_action_start_record">開始錄影</string>
+    <string name="obs_keepalive_action_stop_record">停止錄影</string>
+    <string name="obs_keepalive_action_pause_record">暫停錄影</string>
+    <string name="obs_keepalive_action_resume_record">繼續錄影</string>
+    <string name="obs_keepalive_action_save_replay">儲存重播</string>
+    <string name="obs_floating_short_stream">串流</string>
+    <string name="obs_floating_short_stop_stream">停播</string>
+    <string name="obs_floating_short_record">錄影</string>
+    <string name="obs_floating_short_stop_record">停錄</string>
+    <string name="obs_floating_short_pause">暫停</string>
+    <string name="obs_floating_short_resume">繼續</string>
+    <string name="obs_floating_short_replay">存重播</string>
+    <string name="obs_floating_short_home">主畫面</string>
+</resources>

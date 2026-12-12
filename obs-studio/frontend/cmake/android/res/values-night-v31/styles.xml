@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="ObsAndroidTheme.System" parent="ObsAndroidThemeBase">
+        <item name="android:windowBackground">#1D1F26</item>
+        <item name="android:colorBackground">#1D1F26</item>
+        <item name="android:statusBarColor">#1D1F26</item>
+        <item name="android:navigationBarColor">#1D1F26</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+        <item name="android:windowSplashScreenBackground">#1D1F26</item>
+        <item name="android:windowSplashScreenAnimatedIcon">@drawable/obs_splash_icon</item>
+    </style>
+</resources>

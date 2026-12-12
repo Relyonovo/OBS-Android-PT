@@ -1,0 +1,140 @@
+<?xml version="1.0"?>
+<!-- Application manifest used by androiddeployqt. Keep capture permissions,
+     foreground service types, and optional hardware declarations in sync. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools"
+    package="com.obsproject.studio"
+    android:installLocation="auto"
+    android:versionCode="40"
+    android:versionName="0.3.1">
+    <uses-permission android:name="android.permission.INTERNET"  />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"  />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE"  />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE"  />
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE"  />
+    <uses-permission android:name="android.permission.RECORD_AUDIO"  />
+    <!-- P-17：内置摄像头采集源（Camera2 NDK）。不申请这一条，ACameraManager_openCamera
+         直接失败，而失败原因是"没权限"却报成"打不开设备"，属性页里说不清楚。 -->
+    <uses-permission android:name="android.permission.CAMERA"  />
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE"  />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE"  />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+    <!-- P-18-a：Android 14+ 要求"投影进行期间"由一个 mediaProjection 档的前台服务兜着，
+         而这一档要单独的权限（与下面 service 的类型声明成套，缺任何一处就是不一致）。
+         b109 已实测到缺这一档的后果（不是推定）：只报 specialUse 时换令牌当场抛
+           java.lang.SecurityException: Media projections require a foreground service of type
+           ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+         栈停在 MediaProjectionManager.getMediaProjection() —— 门在取令牌这一步，不在建 VirtualDisplay。
+         原文与处置抄在 ObsProjectionHost.takeToken 上方。 -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION"  />
+    <!-- Optional: enables automatic toggling of system "Show taps" (show_touches) during screen capture
+         when granted via ADB or Shizuku (pm grant com.obsproject.studio android.permission.WRITE_SECURE_SETTINGS). -->
+    <uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS" tools:ignore="ProtectedPermissions" />
+    <uses-permission android:name="android.permission.WAKE_LOCK"  />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS"  />
+    <uses-feature android:name="android.hardware.microphone" android:required="false" />
+    <uses-feature android:name="android.hardware.usb.host" android:required="false" />
+    <!-- camera.any = "有任何一个摄像头就行"。**光写这一条不够**：b92 的 aapt dump badging 实测到
+         申请了 CAMERA 权限之后，系统会**隐含**加一条 required 的 android.hardware.camera
+         （原话 uses-implied-feature: name='android.hardware.camera'
+          reason='requested android.permission.CAMERA permission'），
+         camera.any 上的 required=false 抵不掉它。不显式压掉的话，后果就是"没相机的设备被判定不兼容、
+         装不上 OBS"—— 恰好是 required=false 本来要防的那件事。⇒ 这两条必须成对出现，
+         缺 android.hardware.camera 那条是假绿：清单看着对，打出来的兼容性过滤器不是。 -->
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
+    <uses-feature android:name="android.hardware.camera.any" android:required="false" />
+    <supports-screens
+        android:anyDensity="true"
+        android:largeScreens="true"
+        android:normalScreens="true"
+        android:smallScreens="true" />
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="https" />
+        </intent>
+    </queries>
+    <application
+        android:name="org.qtproject.qt.android.bindings.QtApplication"
+        android:hardwareAccelerated="true"
+        android:usesCleartextTraffic="true"
+        android:label="@string/app_name"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher"
+        android:requestLegacyExternalStorage="true"
+        android:allowBackup="true"
+        android:fullBackupOnly="false">
+
+        <!-- 3-5：推流/录制期间的前台服务。exported=false —— 只由本进程的 native 桥起停。
+             人工用 am start-foreground-service 验证时要带 -n 且从 shell 起（shell 不受后台启动限制）。
+             P-18-a 把类型从单一 specialUse 扩成 specialUse|mediaProjection 两个：OBS 只有这一个保活服务
+             （开两个 = 两条常驻通知），所以它得同时代表"在编码上传"和"在投影"两格，实际用哪一档由
+             ObsForegroundService.promoteToForeground() 按当时的令牌态现算。清单这里是**上界**：
+             少声明一位，startForeground 传那个位就 SecurityException；多声明一位不做事不会用到。 -->
+        <service
+            android:name="com.obsproject.studio.ObsForegroundService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse|mediaProjection|camera|microphone">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="OBS Studio foreground service for encoding and streaming/recording" />
+        </service>
+
+        <!-- P-18-a：屏幕采集同意的透明代理 Activity（见 ObsProjectionConsentActivity.java /
+             ObsProjectionHost.java 头注释：MediaProjection 是一次性 token、没有可查状态，
+             所以必须真有一个收得到 onActivityResult 的地方，而不能照抄 ObsPermissionHost 那套
+             "只弹框、结果靠现读"）。
+             exported=false —— 只由本进程 startActivity 拉起；人工冒烟时 root 的 am start 照样能起。
+             Translucent.NoTitleBar：它自己一帧都不画，同意框是系统的那个 Activity。
+             excludeFromRecents：代理活动不该出现在最近任务里（用户只见 OBS 一个入口）。
+             不开 noHistory：我本来想加，但那会让"活动已离场"与"结果正在送达"两件事的先后
+             变成要靠运气，而每条路径都已经自己 finish() 了，收益为零、风险不为零 ⇒ 去掉。
+             screenOrientation 跟着主界面钉成 sensorLandscape（人工定的口径：只做横屏）。 -->
+        <activity
+            android:name="com.obsproject.studio.ObsProjectionConsentActivity"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:screenOrientation="sensorLandscape" />
+
+        <activity
+            android:name="org.qtproject.qt.android.bindings.QtActivity"
+            android:theme="@style/ObsAndroidTheme"
+            android:configChanges="orientation|uiMode|screenLayout|screenSize|smallestScreenSize|layoutDirection|locale|fontScale|keyboard|keyboardHidden|navigation|mcc|mnc|density"
+            android:label="@string/app_name"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher"
+            android:launchMode="singleTop"
+            android:screenOrientation="sensorLandscape"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+
+          <meta-data
+                android:name="android.app.lib_name"
+                android:value="obs" />
+
+          <meta-data
+                android:name="android.app.arguments"
+                android:value="" />
+
+          <meta-data
+                android:name="android.app.background_running"
+                android:value="true" />
+        </activity>
+
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.qtprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/qtprovider_paths"/>
+        </provider>
+    </application>
+</manifest>

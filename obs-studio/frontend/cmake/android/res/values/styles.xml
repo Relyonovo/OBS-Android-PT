@@ -1,0 +1,59 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="ObsAndroidThemeBase" parent="@android:style/Theme.DeviceDefault.NoActionBar">
+        <item name="android:windowBackground">#1D1F26</item>
+        <item name="android:colorBackground">#1D1F26</item>
+        <item name="android:statusBarColor">#1D1F26</item>
+        <item name="android:navigationBarColor">#1D1F26</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+    </style>
+
+    <style name="ObsAndroidTheme" parent="ObsAndroidThemeBase" />
+
+    <style name="ObsAndroidTheme.Acri" parent="ObsAndroidThemeBase">
+        <item name="android:windowBackground">#101010</item>
+        <item name="android:colorBackground">#101010</item>
+        <item name="android:statusBarColor">#101010</item>
+        <item name="android:navigationBarColor">#101010</item>
+    </style>
+
+    <style name="ObsAndroidTheme.Grey" parent="ObsAndroidThemeBase">
+        <item name="android:windowBackground">#212121</item>
+        <item name="android:colorBackground">#212121</item>
+        <item name="android:statusBarColor">#212121</item>
+        <item name="android:navigationBarColor">#212121</item>
+    </style>
+
+    <style name="ObsAndroidTheme.Rachni" parent="ObsAndroidThemeBase">
+        <item name="android:windowBackground">#31363B</item>
+        <item name="android:colorBackground">#31363B</item>
+        <item name="android:statusBarColor">#31363B</item>
+        <item name="android:navigationBarColor">#31363B</item>
+    </style>
+
+    <style name="ObsAndroidTheme.Classic" parent="ObsAndroidThemeBase">
+        <item name="android:windowBackground">#3A393A</item>
+        <item name="android:colorBackground">#3A393A</item>
+        <item name="android:statusBarColor">#3A393A</item>
+        <item name="android:navigationBarColor">#3A393A</item>
+    </style>
+
+    <style name="ObsAndroidTheme.Light" parent="ObsAndroidThemeBase">
+        <item name="android:windowBackground">#D3D3D3</item>
+        <item name="android:colorBackground">#D3D3D3</item>
+        <item name="android:statusBarColor">#D3D3D3</item>
+        <item name="android:navigationBarColor">#D3D3D3</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
+    </style>
+
+    <style name="ObsAndroidTheme.System" parent="ObsAndroidThemeBase">
+        <item name="android:windowBackground">#F5F5F5</item>
+        <item name="android:colorBackground">#F5F5F5</item>
+        <item name="android:statusBarColor">#F5F5F5</item>
+        <item name="android:navigationBarColor">#F5F5F5</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
+    </style>
+</resources>
