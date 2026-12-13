@@ -265,8 +265,11 @@ static void fcl_capture_render(void *data, gs_effect_t *effect)
 		if (!c->tex || gs_texture_get_width(c->tex) != w || gs_texture_get_height(c->tex) != h) {
 			if (c->tex)
 				gs_texture_destroy(c->tex);
+			/* 必须带 GS_DYNAMIC：后续帧走 gs_texture_set_image，
+			 * 静态纹理上该调用会失败（日志 "Texture is not dynamic"），
+			 * 表现就是画面冻结在创建时的第一帧。 */
 			const uint8_t *planes[1] = {g_shared.frame};
-			c->tex = gs_texture_create(w, h, GS_RGBA, 1, planes, 0);
+			c->tex = gs_texture_create(w, h, GS_RGBA, 1, planes, GS_DYNAMIC);
 		} else {
 			gs_texture_set_image(c->tex, g_shared.frame, w * 4u, false);
 		}
