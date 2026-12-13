@@ -98,7 +98,14 @@ static void store_frame(const uint8_t *data, uint32_t w, uint32_t h)
 	g_shared.width = w;
 	g_shared.height = h;
 	g_shared.seq++;
+
+	const uint64_t seq = g_shared.seq;
 	pthread_mutex_unlock(&g_shared.lock);
+
+	if (seq == 1)
+		blog(LOG_INFO, "[FCL 游戏源] 收到首帧 %ux%u（%u 字节）", w, h, (unsigned)bytes);
+	else if (seq % 300 == 0)
+		blog(LOG_INFO, "[FCL 游戏源] 已接收 %llu 帧，最近 %ux%u", (unsigned long long)seq, w, h);
 }
 
 static void serve_client(int fd)
