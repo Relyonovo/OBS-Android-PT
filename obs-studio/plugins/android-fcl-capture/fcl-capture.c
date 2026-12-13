@@ -12,6 +12,7 @@
  * 监听器是进程级单例：多个「FCL 游戏源」实例共享同一路帧流，
  * 否则第二个实例 bind 同一端口会失败、界面上永远“等待连接”。
  */
+#include <android/hardware_buffer.h>
 #include <arpa/inet.h>
 #include <errno.h>
 #include <netinet/in.h>
@@ -19,10 +20,12 @@
 #include <obs-module.h>
 #include <pthread.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 #define FCL_CAP_PORT 39187
@@ -31,6 +34,8 @@
 #define FCL_CAP_MAX_W 2560
 #define FCL_CAP_MAX_H 1440
 #define FCL_CTL_MAGIC 0x4F425343u /* 'OBSC'：OBS→FCL 的控制包 */
+#define FCL_AHB_MAGIC 0x4F425341u /* 'OBSA'：零拷贝帧头 */
+#define FCL_AHB_SOCKET "fcl_ahb"
 #define FCL_DEFAULT_FPS 30
 #define FCL_DEFAULT_MAX_WIDTH 1280
 
@@ -65,10 +70,18 @@ struct fcl_shared {
 	volatile int client_fd;
 	int fps;
 	int max_width;
+	/* 零拷贝通道 */
+	int ahb_listen_fd;
+	pthread_t ahb_thread;
+	AHardwareBuffer *ahb;
+	uint32_t ahb_w;
+	uint32_t ahb_h;
+	uint64_t ahb_seq;
 };
 
 static struct fcl_shared g_shared = {
 	.listen_fd = -1,
+	.ahb_listen_fd = -1,
 	.client_fd = -1,
 	.fps = FCL_DEFAULT_FPS,
 	.max_width = FCL_DEFAULT_MAX_WIDTH,
@@ -91,6 +104,12 @@ struct fcl_capture {
 	obs_source_t *source;
 	uint64_t rendered_seq;
 	gs_texture_t *tex;
+	/* 零拷贝路径 */
+	gs_android_external_texture_t *ext;
+	uint32_t ext_w;
+	uint32_t ext_h;
+	uint64_t rendered_ahb_seq;
+	gs_texture_t *ahb_tex;
 };
 
 static bool read_fully(int fd, void *buf, size_t size)
@@ -170,6 +189,108 @@ static void serve_client(int fd)
 	}
 
 	free(payload);
+}
+
+/* ---- 零拷贝通道：接收 AHardwareBuffer 句柄 ---- */
+
+static bool read_fully2(int fd, void *buf, size_t size)
+{
+	uint8_t *p = buf;
+	size_t got = 0;
+	while (got < size) {
+		ssize_t n = recv(fd, p + got, size - got, 0);
+		if (n == 0)
+			return false;
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			return false;
+		}
+		got += (size_t)n;
+	}
+	return true;
+}
+
+static void *ahb_thread(void *unused)
+{
+	UNUSED_PARAMETER(unused);
+
+	while (!g_shared.stopping) {
+		struct sockaddr_un addr;
+		socklen_t addr_len = sizeof(addr);
+		int fd = accept(g_shared.ahb_listen_fd, (struct sockaddr *)&addr, &addr_len);
+		if (fd < 0) {
+			if (errno == EINTR)
+				continue;
+			if (errno == EBADF || errno == EINVAL)
+				break;
+			usleep(200 * 1000);
+			continue;
+		}
+
+		blog(LOG_INFO, "[FCL 游戏源] 零拷贝通道已连接");
+		while (!g_shared.stopping) {
+			struct fcl_frame_header hdr;
+			if (!read_fully2(fd, &hdr, sizeof(hdr)))
+				break;
+			if (hdr.magic != FCL_AHB_MAGIC || hdr.width == 0 || hdr.height == 0 ||
+			    hdr.width > FCL_CAP_MAX_W || hdr.height > FCL_CAP_MAX_H)
+				break;
+
+			AHardwareBuffer *incoming = NULL;
+			if (AHardwareBuffer_recvHandleFromUnixSocket(fd, &incoming) != 0 || !incoming) {
+				blog(LOG_WARNING, "[FCL 游戏源] 接收共享缓冲失败");
+				break;
+			}
+
+			pthread_mutex_lock(&g_shared.lock);
+			AHardwareBuffer *old = g_shared.ahb;
+			g_shared.ahb = incoming;
+			g_shared.ahb_w = hdr.width;
+			g_shared.ahb_h = hdr.height;
+			g_shared.ahb_seq++;
+			pthread_mutex_unlock(&g_shared.lock);
+
+			if (old)
+				AHardwareBuffer_release(old);
+		}
+		close(fd);
+		if (!g_shared.stopping)
+			blog(LOG_INFO, "[FCL 游戏源] 零拷贝通道断开");
+	}
+	return NULL;
+}
+
+static void start_ahb_listener(void)
+{
+	if (g_shared.ahb_listen_fd >= 0)
+		return;
+
+	int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	if (fd < 0)
+		return;
+
+	struct sockaddr_un addr;
+	memset(&addr, 0, sizeof(addr));
+	addr.sun_family = AF_UNIX;
+	addr.sun_path[0] = '\0'; /* abstract namespace */
+	strncpy(addr.sun_path + 1, FCL_AHB_SOCKET, sizeof(addr.sun_path) - 2);
+	const socklen_t len =
+		(socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + strlen(FCL_AHB_SOCKET));
+
+	if (bind(fd, (struct sockaddr *)&addr, len) != 0 || listen(fd, 1) != 0) {
+		blog(LOG_WARNING, "[FCL 游戏源] 零拷贝监听失败：%s", strerror(errno));
+		close(fd);
+		return;
+	}
+
+	g_shared.ahb_listen_fd = fd;
+	if (pthread_create(&g_shared.ahb_thread, NULL, ahb_thread, NULL) != 0) {
+		close(fd);
+		g_shared.ahb_listen_fd = -1;
+		return;
+	}
+	blog(LOG_INFO, "[FCL 游戏源] 零拷贝监听已启动（@%s）", FCL_AHB_SOCKET);
 }
 
 static void *capture_thread(void *unused)
@@ -282,6 +403,7 @@ static void *fcl_capture_create(obs_data_t *settings, obs_source_t *source)
 
 	c->source = source;
 	start_listener();
+	start_ahb_listener();
 	return c;
 }
 
@@ -308,19 +430,21 @@ static void fcl_capture_destroy(void *data)
 		return;
 	if (c->tex)
 		gs_texture_destroy(c->tex);
+	if (c->ext)
+		gs_android_external_texture_destroy(c->ext);
 	free(c);
 }
 
 static uint32_t fcl_capture_width(void *data)
 {
 	UNUSED_PARAMETER(data);
-	return g_shared.width;
+	return g_shared.ahb ? g_shared.ahb_w : g_shared.width;
 }
 
 static uint32_t fcl_capture_height(void *data)
 {
 	UNUSED_PARAMETER(data);
-	return g_shared.height;
+	return g_shared.ahb ? g_shared.ahb_h : g_shared.height;
 }
 
 static void fcl_capture_render(void *data, gs_effect_t *effect)
@@ -330,6 +454,40 @@ static void fcl_capture_render(void *data, gs_effect_t *effect)
 	struct fcl_capture *c = data;
 	if (!c)
 		return;
+
+	/* 零拷贝路径优先：直接把共享缓冲挂成外部纹理，像素不过 CPU。 */
+	pthread_mutex_lock(&g_shared.lock);
+	AHardwareBuffer *buf = g_shared.ahb;
+	const uint32_t aw = g_shared.ahb_w;
+	const uint32_t ah = g_shared.ahb_h;
+	const uint64_t aseq = g_shared.ahb_seq;
+	if (buf)
+		AHardwareBuffer_acquire(buf);
+	pthread_mutex_unlock(&g_shared.lock);
+
+	if (buf) {
+		if (aseq != c->rendered_ahb_seq) {
+			if (!c->ext || c->ext_w != aw || c->ext_h != ah) {
+				if (c->ext)
+					gs_android_external_texture_destroy(c->ext);
+				c->ext = gs_android_external_texture_create(aw, ah);
+				c->ext_w = aw;
+				c->ext_h = ah;
+				c->ahb_tex = NULL;
+			}
+			if (c->ext) {
+				const float transform[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+				if (gs_android_external_texture_set_buffer(c->ext, buf))
+					c->ahb_tex = gs_android_external_texture_render(c->ext, transform);
+				c->rendered_ahb_seq = aseq;
+			}
+		}
+		AHardwareBuffer_release(buf);
+		if (c->ahb_tex) {
+			obs_source_draw(c->ahb_tex, 0, 0, 0, 0, false);
+			return;
+		}
+	}
 
 	pthread_mutex_lock(&g_shared.lock);
 	const uint32_t w = g_shared.width;

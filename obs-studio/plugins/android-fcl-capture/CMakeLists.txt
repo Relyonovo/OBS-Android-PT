@@ -8,7 +8,8 @@ target_link_libraries(android-fcl-capture PRIVATE OBS::libobs)
 
 if(OS_ANDROID)
   # 只需要 sockets 与线程；不链接 android 或 mediandk，打包账与 android-screen 不同档。
-  target_link_libraries(android-fcl-capture PRIVATE log)
+  # android：AHardwareBuffer 句柄收发；log：日志
+  target_link_libraries(android-fcl-capture PRIVATE android log)
 endif()
 
 set_target_properties_obs(android-fcl-capture PROPERTIES FOLDER plugins/android-fcl-capture PREFIX "")
