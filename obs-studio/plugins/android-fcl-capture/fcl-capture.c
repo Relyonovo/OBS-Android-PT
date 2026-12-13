@@ -30,6 +30,8 @@
 #define FCL_CAP_VERSION 1u
 #define FCL_CAP_MAX_W 2560
 #define FCL_CAP_MAX_H 1440
+#define FCL_CTL_MAGIC 0x4F425343u /* 'OBSC'：OBS→FCL 的控制包 */
+#define FCL_DEFAULT_FPS 30
 
 struct fcl_frame_header {
 	uint32_t magic;
@@ -39,6 +41,11 @@ struct fcl_frame_header {
 	uint32_t stride;
 	uint32_t payload;
 	uint64_t timestamp_ns;
+};
+
+struct fcl_ctl {
+	uint32_t magic;
+	uint32_t fps;
 };
 
 struct fcl_shared {
@@ -52,9 +59,25 @@ struct fcl_shared {
 	uint32_t width;
 	uint32_t height;
 	uint64_t seq;
+	volatile int client_fd;
+	int fps;
 };
 
-static struct fcl_shared g_shared = {.listen_fd = -1, .lock = PTHREAD_MUTEX_INITIALIZER};
+static struct fcl_shared g_shared = {
+	.listen_fd = -1,
+	.client_fd = -1,
+	.fps = FCL_DEFAULT_FPS,
+	.lock = PTHREAD_MUTEX_INITIALIZER,
+};
+
+/* 把当前帧率下发给已连接的 FCL；未连接时静默忽略。 */
+static void send_ctl_locked(void)
+{
+	if (g_shared.client_fd < 0)
+		return;
+	struct fcl_ctl ctl = {.magic = FCL_CTL_MAGIC, .fps = (uint32_t)g_shared.fps};
+	send(g_shared.client_fd, &ctl, sizeof(ctl), MSG_NOSIGNAL);
+}
 
 struct fcl_capture {
 	obs_source_t *source;
@@ -160,8 +183,15 @@ static void *capture_thread(void *unused)
 
 		int one = 1;
 		setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-		blog(LOG_INFO, "[FCL 游戏源] FCL 已连接，开始接收帧");
+		pthread_mutex_lock(&g_shared.lock);
+		g_shared.client_fd = fd;
+		send_ctl_locked();
+		pthread_mutex_unlock(&g_shared.lock);
+		blog(LOG_INFO, "[FCL 游戏源] FCL 已连接，开始接收帧（要求 %d fps）", g_shared.fps);
 		serve_client(fd);
+		pthread_mutex_lock(&g_shared.lock);
+		g_shared.client_fd = -1;
+		pthread_mutex_unlock(&g_shared.lock);
 		close(fd);
 		if (!g_shared.stopping)
 			blog(LOG_INFO, "[FCL 游戏源] FCL 连接结束，等待重连");
@@ -213,9 +243,19 @@ static const char *fcl_capture_name(void *unused)
 	return "FCL 游戏源";
 }
 
+static uint32_t clamp_fps(int fps)
+{
+	if (fps < 1)
+		return 1;
+	if (fps > 60)
+		return 60;
+	return (uint32_t)fps;
+}
+
 static void *fcl_capture_create(obs_data_t *settings, obs_source_t *source)
 {
-	UNUSED_PARAMETER(settings);
+	obs_data_set_default_int(settings, "fps", FCL_DEFAULT_FPS);
+	g_shared.fps = (int)clamp_fps((int)obs_data_get_int(settings, "fps"));
 
 	struct fcl_capture *c = calloc(1, sizeof(*c));
 	if (!c)
@@ -224,6 +264,20 @@ static void *fcl_capture_create(obs_data_t *settings, obs_source_t *source)
 	c->source = source;
 	start_listener();
 	return c;
+}
+
+static void fcl_capture_update(void *data, obs_data_t *settings)
+{
+	UNUSED_PARAMETER(data);
+	const int fps = (int)clamp_fps((int)obs_data_get_int(settings, "fps"));
+	pthread_mutex_lock(&g_shared.lock);
+	const bool changed = fps != g_shared.fps;
+	g_shared.fps = fps;
+	if (changed)
+		send_ctl_locked();
+	pthread_mutex_unlock(&g_shared.lock);
+	if (changed)
+		blog(LOG_INFO, "[FCL 游戏源] 采集帧率改为 %d", fps);
 }
 
 static void fcl_capture_destroy(void *data)
@@ -285,6 +339,7 @@ static obs_properties_t *fcl_capture_properties(void *data)
 {
 	UNUSED_PARAMETER(data);
 	obs_properties_t *props = obs_properties_create();
+	obs_properties_add_int_slider(props, "fps", "采集帧率（FPS）", 1, 60, 1);
 	obs_properties_add_text(props, "status",
 				"等待 FCL 连接（127.0.0.1:39187）。在 FCL-OBS 里启动游戏后自动开始接收；"
 				"多个本类源共享同一路帧流，端口只监听一次。",
@@ -298,6 +353,7 @@ struct obs_source_info fcl_capture_info = {
 	.output_flags = OBS_SOURCE_VIDEO | OBS_SOURCE_SRGB,
 	.get_name = fcl_capture_name,
 	.create = fcl_capture_create,
+	.update = fcl_capture_update,
 	.destroy = fcl_capture_destroy,
 	.get_width = fcl_capture_width,
 	.get_height = fcl_capture_height,
