@@ -82,6 +82,10 @@ if(OS_ANDROID)
   add_subdirectory(android-capture)
   add_subdirectory(android-camera)
   add_subdirectory(android-screen)
+  #   android-fcl-capture —— 「FCL 游戏源」：接收 FCL（fork 构建，包名 com.tungsten.fcl.debug）
+  #                       在 eglSwapBuffers 前送来的 RGBA 帧（TCP 127.0.0.1:39187）。
+  #                       客户端送帧路线，帧不进系统合成器；只链 OBS::libobs + log。
+  add_subdirectory(android-fcl-capture)
   add_subdirectory(android-mediacodec)
   add_subdirectory(android-browser)
   #   nikon-source     —— Nikon Webcam 采集源（Z 系列，自实现 PTP/MTP 客户端经 libusb 拉
