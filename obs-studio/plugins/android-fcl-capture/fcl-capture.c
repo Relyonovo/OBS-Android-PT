@@ -2,14 +2,15 @@
 /*
  * fcl-capture.c —— 「FCL 游戏源」：接收 FCL 客户端主动送来的帧
  *
- * 配套改动在 FCL 侧（com.tungsten.fcl.debug 的 forked 构建）：它在每次
+ * 配套改动在 FCL 侧（fork 构建，包名 com.tungsten.fcl.debug）：它在每次
  * eglSwapBuffers 之前把后台缓冲读出来，按下面的帧头经 TCP 127.0.0.1:39187 发过来。
  * 这是「客户端送帧」路线：帧不进系统合成器，OBS 直接拿到游戏画面。
  *
  * 帧头（小端，32 字节）：
  *   u32 magic('OBSF') u32 version u32 width u32 height u32 stride u32 payload u64 timestamp_ns
  *
- * Phase 1 实现：CPU 帧 + 同步源渲染。连接断开时源保持上一帧，不报错。
+ * 监听器是进程级单例：多个「FCL 游戏源」实例共享同一路帧流，
+ * 否则第二个实例 bind 同一端口会失败、界面上永远“等待连接”。
  */
 #include <arpa/inet.h>
 #include <errno.h>
@@ -40,10 +41,10 @@ struct fcl_frame_header {
 	uint64_t timestamp_ns;
 };
 
-struct fcl_capture {
-	obs_source_t *source;
+struct fcl_shared {
 	pthread_t thread;
 	volatile bool stopping;
+	volatile bool started;
 	int listen_fd;
 	pthread_mutex_t lock;
 	uint8_t *frame;
@@ -51,6 +52,12 @@ struct fcl_capture {
 	uint32_t width;
 	uint32_t height;
 	uint64_t seq;
+};
+
+static struct fcl_shared g_shared = {.listen_fd = -1, .lock = PTHREAD_MUTEX_INITIALIZER};
+
+struct fcl_capture {
+	obs_source_t *source;
 	uint64_t rendered_seq;
 	gs_texture_t *tex;
 };
@@ -73,33 +80,33 @@ static bool read_fully(int fd, void *buf, size_t size)
 	return true;
 }
 
-static void store_frame(struct fcl_capture *c, const uint8_t *data, uint32_t w, uint32_t h)
+static void store_frame(const uint8_t *data, uint32_t w, uint32_t h)
 {
 	const size_t bytes = (size_t)w * (size_t)h * 4u;
 
-	pthread_mutex_lock(&c->lock);
-	if (c->frame_cap < bytes) {
-		uint8_t *next = realloc(c->frame, bytes);
+	pthread_mutex_lock(&g_shared.lock);
+	if (g_shared.frame_cap < bytes) {
+		uint8_t *next = realloc(g_shared.frame, bytes);
 		if (!next) {
-			pthread_mutex_unlock(&c->lock);
+			pthread_mutex_unlock(&g_shared.lock);
 			return;
 		}
-		c->frame = next;
-		c->frame_cap = bytes;
+		g_shared.frame = next;
+		g_shared.frame_cap = bytes;
 	}
-	memcpy(c->frame, data, bytes);
-	c->width = w;
-	c->height = h;
-	c->seq++;
-	pthread_mutex_unlock(&c->lock);
+	memcpy(g_shared.frame, data, bytes);
+	g_shared.width = w;
+	g_shared.height = h;
+	g_shared.seq++;
+	pthread_mutex_unlock(&g_shared.lock);
 }
 
-static void *serve_client(struct fcl_capture *c, int fd)
+static void serve_client(int fd)
 {
 	uint8_t *payload = NULL;
 	size_t payload_cap = 0;
 
-	while (!c->stopping) {
+	while (!g_shared.stopping) {
 		struct fcl_frame_header hdr;
 		if (!read_fully(fd, &hdr, sizeof(hdr)))
 			break;
@@ -121,21 +128,20 @@ static void *serve_client(struct fcl_capture *c, int fd)
 		if (!read_fully(fd, payload, need))
 			break;
 
-		store_frame(c, payload, hdr.width, hdr.height);
+		store_frame(payload, hdr.width, hdr.height);
 	}
 
 	free(payload);
-	return NULL;
 }
 
-static void *capture_thread(void *data)
+static void *capture_thread(void *unused)
 {
-	struct fcl_capture *c = data;
+	UNUSED_PARAMETER(unused);
 
-	while (!c->stopping) {
+	while (!g_shared.stopping) {
 		struct sockaddr_in addr;
 		socklen_t addr_len = sizeof(addr);
-		int fd = accept(c->listen_fd, (struct sockaddr *)&addr, &addr_len);
+		int fd = accept(g_shared.listen_fd, (struct sockaddr *)&addr, &addr_len);
 		if (fd < 0) {
 			if (errno == EINTR)
 				continue;
@@ -148,22 +154,28 @@ static void *capture_thread(void *data)
 		int one = 1;
 		setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
 		blog(LOG_INFO, "[FCL 游戏源] FCL 已连接，开始接收帧");
-		serve_client(c, fd);
+		serve_client(fd);
 		close(fd);
-		if (!c->stopping)
+		if (!g_shared.stopping)
 			blog(LOG_INFO, "[FCL 游戏源] FCL 连接结束，等待重连");
 	}
 	return NULL;
 }
 
-static bool start_listener(struct fcl_capture *c)
+static void start_listener(void)
 {
-	c->listen_fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-	if (c->listen_fd < 0)
-		return false;
+	if (g_shared.started)
+		return;
+	g_shared.started = true;
+
+	g_shared.listen_fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	if (g_shared.listen_fd < 0) {
+		blog(LOG_WARNING, "[FCL 游戏源] socket() 失败：%s", strerror(errno));
+		return;
+	}
 
 	int one = 1;
-	setsockopt(c->listen_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+	setsockopt(g_shared.listen_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
 
 	struct sockaddr_in addr;
 	memset(&addr, 0, sizeof(addr));
@@ -171,19 +183,21 @@ static bool start_listener(struct fcl_capture *c)
 	addr.sin_port = htons(FCL_CAP_PORT);
 	addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
 
-	if (bind(c->listen_fd, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(c->listen_fd, 1) != 0) {
+	if (bind(g_shared.listen_fd, (struct sockaddr *)&addr, sizeof(addr)) != 0 ||
+	    listen(g_shared.listen_fd, 1) != 0) {
 		blog(LOG_WARNING, "[FCL 游戏源] 监听 %d 端口失败：%s", FCL_CAP_PORT, strerror(errno));
-		close(c->listen_fd);
-		c->listen_fd = -1;
-		return false;
+		close(g_shared.listen_fd);
+		g_shared.listen_fd = -1;
+		return;
 	}
 
-	if (pthread_create(&c->thread, NULL, capture_thread, c) != 0) {
-		close(c->listen_fd);
-		c->listen_fd = -1;
-		return false;
+	if (pthread_create(&g_shared.thread, NULL, capture_thread, NULL) != 0) {
+		close(g_shared.listen_fd);
+		g_shared.listen_fd = -1;
+		return;
 	}
-	return true;
+
+	blog(LOG_INFO, "[FCL 游戏源] 已开始监听 127.0.0.1:%d", FCL_CAP_PORT);
 }
 
 static const char *fcl_capture_name(void *unused)
@@ -201,12 +215,7 @@ static void *fcl_capture_create(obs_data_t *settings, obs_source_t *source)
 		return NULL;
 
 	c->source = source;
-	c->listen_fd = -1;
-	pthread_mutex_init(&c->lock, NULL);
-
-	if (!start_listener(c))
-		blog(LOG_WARNING, "[FCL 游戏源] 未能启动监听，源将保持空白");
-
+	start_listener();
 	return c;
 }
 
@@ -215,35 +224,21 @@ static void fcl_capture_destroy(void *data)
 	struct fcl_capture *c = data;
 	if (!c)
 		return;
-
-	c->stopping = true;
-	if (c->listen_fd >= 0) {
-		shutdown(c->listen_fd, SHUT_RDWR);
-		close(c->listen_fd);
-		c->listen_fd = -1;
-	}
-	if (c->thread) {
-		pthread_join(c->thread, NULL);
-		c->thread = 0;
-	}
-
 	if (c->tex)
 		gs_texture_destroy(c->tex);
-	free(c->frame);
-	pthread_mutex_destroy(&c->lock);
 	free(c);
 }
 
 static uint32_t fcl_capture_width(void *data)
 {
-	struct fcl_capture *c = data;
-	return c ? c->width : 0;
+	UNUSED_PARAMETER(data);
+	return g_shared.width;
 }
 
 static uint32_t fcl_capture_height(void *data)
 {
-	struct fcl_capture *c = data;
-	return c ? c->height : 0;
+	UNUSED_PARAMETER(data);
+	return g_shared.height;
 }
 
 static void fcl_capture_render(void *data, gs_effect_t *effect)
@@ -254,23 +249,23 @@ static void fcl_capture_render(void *data, gs_effect_t *effect)
 	if (!c)
 		return;
 
-	pthread_mutex_lock(&c->lock);
-	const uint32_t w = c->width;
-	const uint32_t h = c->height;
-	const bool fresh = c->frame && c->seq != c->rendered_seq && w && h;
+	pthread_mutex_lock(&g_shared.lock);
+	const uint32_t w = g_shared.width;
+	const uint32_t h = g_shared.height;
+	const bool fresh = g_shared.frame && g_shared.seq != c->rendered_seq && w && h;
 
 	if (fresh) {
 		if (!c->tex || gs_texture_get_width(c->tex) != w || gs_texture_get_height(c->tex) != h) {
 			if (c->tex)
 				gs_texture_destroy(c->tex);
-			const uint8_t *planes[1] = {c->frame};
+			const uint8_t *planes[1] = {g_shared.frame};
 			c->tex = gs_texture_create(w, h, GS_RGBA, 1, planes, 0);
 		} else {
-			gs_texture_set_image(c->tex, c->frame, w * 4u, false);
+			gs_texture_set_image(c->tex, g_shared.frame, w * 4u, false);
 		}
-		c->rendered_seq = c->seq;
+		c->rendered_seq = g_shared.seq;
 	}
-	pthread_mutex_unlock(&c->lock);
+	pthread_mutex_unlock(&g_shared.lock);
 
 	if (c->tex)
 		obs_source_draw(c->tex, 0, 0, 0, 0, false);
@@ -281,7 +276,8 @@ static obs_properties_t *fcl_capture_properties(void *data)
 	UNUSED_PARAMETER(data);
 	obs_properties_t *props = obs_properties_create();
 	obs_properties_add_text(props, "status",
-				"等待 FCL 连接（127.0.0.1:39187）。在 FCL-OBS 里启动游戏后自动开始接收。",
+				"等待 FCL 连接（127.0.0.1:39187）。在 FCL-OBS 里启动游戏后自动开始接收；"
+				"多个本类源共享同一路帧流，端口只监听一次。",
 				OBS_TEXT_INFO);
 	return props;
 }
