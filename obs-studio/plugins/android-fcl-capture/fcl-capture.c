@@ -13,11 +13,14 @@
  * 否则第二个实例 bind 同一端口会失败、界面上永远“等待连接”。
  */
 #include <android/hardware_buffer.h>
+#include <android/hardware_buffer_jni.h>
 #include <arpa/inet.h>
 #include <errno.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <obs-module.h>
+#include <obs-android.h>
+#include <jni.h>
 #include <pthread.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -110,6 +113,8 @@ struct fcl_capture {
 	uint32_t ext_h;
 	uint64_t rendered_ahb_seq;
 	gs_texture_t *ahb_tex;
+	/* Binder 通道（ContentProvider）已消费到的序号 */
+	long provider_seq;
 };
 
 static bool read_fully(int fd, void *buf, size_t size)
@@ -447,6 +452,70 @@ static uint32_t fcl_capture_height(void *data)
 	return g_shared.ahb ? g_shared.ahb_h : g_shared.height;
 }
 
+/* 轮询 Java 侧的 FclCaptureHost：FCL 通过 ContentProvider 送达的最新 AHardwareBuffer。 */
+static void poll_provider(struct fcl_capture *c)
+{
+	JavaVM *vm = (JavaVM *)obs_android_get_java_vm();
+	if (!vm || !c)
+		return;
+
+	JNIEnv *env = NULL;
+	if ((*vm)->GetEnv(vm, (void **)&env, JNI_VERSION_1_6) != JNI_OK) {
+		if ((*vm)->AttachCurrentThread(vm, &env, NULL) != JNI_OK)
+			return;
+	}
+
+	jclass cls = (*env)->FindClass(env, "com/obsproject/studio/FclCaptureHost");
+	if (!cls) {
+		if ((*env)->ExceptionCheck(env))
+			(*env)->ExceptionClear(env);
+		return;
+	}
+
+	jmethodID seq_m = (*env)->GetStaticMethodID(env, cls, "sequence", "()J");
+	if (!seq_m) {
+		(*env)->ExceptionClear(env);
+		(*env)->DeleteLocalRef(env, cls);
+		return;
+	}
+
+	const jlong seq = (*env)->CallStaticLongMethod(env, cls, seq_m);
+	if (seq > 0 && seq != c->provider_seq) {
+		jmethodID buf_m = (*env)->GetStaticMethodID(env, cls, "buffer",
+							    "()Landroid/hardware/HardwareBuffer;");
+		jmethodID w_m = (*env)->GetStaticMethodID(env, cls, "width", "()I");
+		jmethodID h_m = (*env)->GetStaticMethodID(env, cls, "height", "()I");
+		if (buf_m && w_m && h_m) {
+			jobject handle = (*env)->CallStaticObjectMethod(env, cls, buf_m);
+			const jint w = (*env)->CallStaticIntMethod(env, cls, w_m);
+			const jint h = (*env)->CallStaticIntMethod(env, cls, h_m);
+			if (handle) {
+				AHardwareBuffer *ahb = AHardwareBuffer_fromHardwareBuffer(env, handle);
+				if (ahb) {
+					AHardwareBuffer_acquire(ahb);
+					pthread_mutex_lock(&g_shared.lock);
+					AHardwareBuffer *old = g_shared.ahb;
+					g_shared.ahb = ahb;
+					g_shared.ahb_w = (uint32_t)w;
+					g_shared.ahb_h = (uint32_t)h;
+					g_shared.ahb_seq++;
+					pthread_mutex_unlock(&g_shared.lock);
+					if (old)
+						AHardwareBuffer_release(old);
+				}
+				(*env)->DeleteLocalRef(env, handle);
+			}
+			c->provider_seq = (long)seq;
+			if (w > 0 && h > 0)
+				blog(LOG_INFO, "[FCL 游戏源] 通过 Binder 收到零拷贝帧 %dx%d", (int)w, (int)h);
+		} else {
+			(*env)->ExceptionClear(env);
+		}
+	}
+
+	(*env)->DeleteLocalRef(env, cls);
+}
+
 static void fcl_capture_render(void *data, gs_effect_t *effect)
 {
 	UNUSED_PARAMETER(effect);
@@ -454,6 +523,8 @@ static void fcl_capture_render(void *data, gs_effect_t *effect)
 	struct fcl_capture *c = data;
 	if (!c)
 		return;
+
+	poll_provider(c);
 
 	/* 零拷贝路径优先：直接把共享缓冲挂成外部纹理，像素不过 CPU。 */
 	pthread_mutex_lock(&g_shared.lock);

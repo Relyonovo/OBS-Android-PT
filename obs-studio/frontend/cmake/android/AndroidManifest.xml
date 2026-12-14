@@ -127,6 +127,13 @@
                 android:value="true" />
         </activity>
 
+        <!-- FCL 零拷贝帧入口：FCL 通过 Binder 把 AHardwareBuffer 传进来。
+             必须 exported，内容进程之间连不上抽象 unix socket（SELinux 拒绝）。 -->
+        <provider
+            android:name="com.obsproject.studio.FclCaptureProvider"
+            android:authorities="${applicationId}.fclcapture"
+            android:exported="true" />
+
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.qtprovider"
