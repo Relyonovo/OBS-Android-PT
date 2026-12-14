@@ -469,6 +469,11 @@ static void poll_provider(struct fcl_capture *c)
 	if (!cls) {
 		if ((*env)->ExceptionCheck(env))
 			(*env)->ExceptionClear(env);
+		static bool class_missing_logged;
+		if (!class_missing_logged) {
+			class_missing_logged = true;
+			blog(LOG_WARNING, "[FCL 游戏源] 找不到 FclCaptureHost 类");
+		}
 		return;
 	}
 
@@ -506,8 +511,14 @@ static void poll_provider(struct fcl_capture *c)
 				(*env)->DeleteLocalRef(env, handle);
 			}
 			c->provider_seq = (long)seq;
-			if (w > 0 && h > 0)
-				blog(LOG_INFO, "[FCL 游戏源] 通过 Binder 收到零拷贝帧 %dx%d", (int)w, (int)h);
+			if (w > 0 && h > 0) {
+				static bool first_logged;
+				if (!first_logged) {
+					first_logged = true;
+					blog(LOG_INFO, "[FCL 游戏源] 通过 Binder 收到零拷贝帧 %dx%d",
+					     (int)w, (int)h);
+				}
+			}
 		} else {
 			(*env)->ExceptionClear(env);
 		}
