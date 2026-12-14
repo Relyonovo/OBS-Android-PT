@@ -626,7 +626,19 @@ static void fcl_capture_render(void *data, gs_effect_t *effect)
 		}
 		AHardwareBuffer_release(buf);
 		if (c->ahb_tex) {
-			obs_source_draw(c->ahb_tex, 0, 0, 0, 0, false);
+			/* 与屏幕源一致：用基础 effect 的 Draw 技术绘制（预乘 alpha 混合）。 */
+			gs_effect_t *draw = obs_get_base_effect(OBS_EFFECT_DEFAULT);
+			const bool scrgb = gs_get_color_space() == GS_CS_709_SCRGB;
+			const char *technique = scrgb ? "DrawMultiply" : "Draw";
+			if (scrgb)
+				gs_effect_set_float(gs_effect_get_param_by_name(draw, "multiplier"),
+						    obs_get_video_sdr_white_level() / 80.0f);
+			gs_blend_state_push();
+			gs_blend_function_separate(GS_BLEND_ONE, GS_BLEND_INVSRCALPHA, GS_BLEND_ONE,
+						   GS_BLEND_INVSRCALPHA);
+			while (gs_effect_loop(draw, technique))
+				obs_source_draw(c->ahb_tex, 0, 0, aw, ah, false);
+			gs_blend_state_pop();
 			return;
 		}
 	}
