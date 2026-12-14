@@ -452,6 +452,40 @@ static uint32_t fcl_capture_height(void *data)
 	return g_shared.ahb ? g_shared.ahb_h : g_shared.height;
 }
 
+/* native 线程上 FindClass 只能找到系统类；应用类要走 App Context 的 ClassLoader。 */
+static jclass find_app_class(JNIEnv *env, const char *name)
+{
+	jobject context = obs_android_get_app_context();
+	if (!context)
+		return NULL;
+
+	jclass context_cls = (*env)->FindClass(env, "android/content/Context");
+	if (!context_cls)
+		return NULL;
+	jmethodID get_class_loader =
+		(*env)->GetMethodID(env, context_cls, "getClassLoader", "()Ljava/lang/ClassLoader;");
+	if (!get_class_loader)
+		return NULL;
+	jobject loader = (*env)->CallObjectMethod(env, context, get_class_loader);
+	if (!loader)
+		return NULL;
+
+	jclass loader_cls = (*env)->FindClass(env, "java/lang/ClassLoader");
+	if (!loader_cls)
+		return NULL;
+	jmethodID load_class = (*env)->GetMethodID(env, loader_cls, "loadClass",
+						   "(Ljava/lang/String;)Ljava/lang/Class;");
+	if (!load_class)
+		return NULL;
+	jstring jname = (*env)->NewStringUTF(env, name);
+	jclass result = (jclass)(*env)->CallObjectMethod(env, loader, load_class, jname);
+	if ((*env)->ExceptionCheck(env)) {
+		(*env)->ExceptionClear(env);
+		result = NULL;
+	}
+	return result;
+}
+
 /* 轮询 Java 侧的 FclCaptureHost：FCL 通过 ContentProvider 送达的最新 AHardwareBuffer。 */
 static void poll_provider(struct fcl_capture *c)
 {
@@ -465,14 +499,16 @@ static void poll_provider(struct fcl_capture *c)
 			return;
 	}
 
-	jclass cls = (*env)->FindClass(env, "com/obsproject/studio/FclCaptureHost");
+	/* native 线程上的 FindClass 用的是系统类加载器，找不到应用层的类；
+	 * 必须经 App Context 的 ClassLoader 加载。 */
+	jclass cls = find_app_class(env, "com.obsproject.studio.FclCaptureHost");
 	if (!cls) {
 		if ((*env)->ExceptionCheck(env))
 			(*env)->ExceptionClear(env);
 		static bool class_missing_logged;
 		if (!class_missing_logged) {
 			class_missing_logged = true;
-			blog(LOG_WARNING, "[FCL 游戏源] 找不到 FclCaptureHost 类");
+			blog(LOG_WARNING, "[FCL 游戏源] 找不到 FclCaptureHost 类（ClassLoader 也失败）");
 		}
 		return;
 	}
