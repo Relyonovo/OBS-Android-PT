@@ -592,12 +592,36 @@ static void fcl_capture_render(void *data, gs_effect_t *effect)
 				c->ext_w = aw;
 				c->ext_h = ah;
 				c->ahb_tex = NULL;
+				if (c->ext)
+					blog(LOG_INFO, "[FCL 游戏源] 外部纹理已创建 %ux%u", aw, ah);
 			}
 			if (c->ext) {
 				const float transform[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
-				if (gs_android_external_texture_set_buffer(c->ext, buf))
-					c->ahb_tex = gs_android_external_texture_render(c->ext, transform);
+				const bool set_ok = gs_android_external_texture_set_buffer(c->ext, buf);
+				if (!set_ok) {
+					static bool set_fail_logged;
+					if (!set_fail_logged) {
+						set_fail_logged = true;
+						blog(LOG_WARNING, "[FCL 游戏源] 外部纹理 set_buffer 失败");
+					}
+				}
+				c->ahb_tex = set_ok ? gs_android_external_texture_render(c->ext, transform)
+						    : NULL;
+				if (set_ok && !c->ahb_tex) {
+					static bool render_fail_logged;
+					if (!render_fail_logged) {
+						render_fail_logged = true;
+						blog(LOG_WARNING, "[FCL 游戏源] 外部纹理 render 返回 NULL");
+					}
+				}
 				c->rendered_ahb_seq = aseq;
+			} else {
+				static bool ext_fail_logged;
+				if (!ext_fail_logged) {
+					ext_fail_logged = true;
+					blog(LOG_WARNING,
+					     "[FCL 游戏源] 外部纹理创建失败 %ux%u", aw, ah);
+				}
 			}
 		}
 		AHardwareBuffer_release(buf);
