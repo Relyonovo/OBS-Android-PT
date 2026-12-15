@@ -400,6 +400,12 @@ struct external_texture {
 	GLuint external, program, vao, fbo;
 	GLint transform, image;
 	gs_texture_t *output;
+	/* 直采：把同一张 EGLImage 挂到 GL_TEXTURE_2D 上，直接给基础 effect 采样，
+	 * 省掉 OES→RGBA 的整帧拷贝。默认不用，由调用方按需选择。 */
+	GLuint direct_tex;
+	gs_texture_t *direct_view;
+	EGLImageKHR current_image;
+	gs_device_t *device;
 	uint32_t width, height;
 	/* Set only when frames arrive as AHardwareBuffers (reader mode). */
 	EGLDisplay egl_display;
@@ -572,6 +578,24 @@ static int create_release_fence(struct external_texture *t)
 	return -1;
 }
 
+static gs_texture_t *create_direct_view(struct external_texture *t)
+{
+	struct gs_texture_2d *tex = bzalloc(sizeof(*tex));
+	tex->base.device = t->device;
+	tex->base.type = GS_TEXTURE_2D;
+	tex->base.format = GS_RGBA;
+	tex->base.gl_format = GL_RGBA;
+	tex->base.gl_internal_format = GL_RGBA;
+	tex->base.gl_type = GL_UNSIGNED_BYTE;
+	tex->base.gl_target = GL_TEXTURE_2D;
+	tex->base.texture = t->direct_tex;
+	tex->base.levels = 1;
+	tex->base.borrowed = true;
+	tex->width = t->width;
+	tex->height = t->height;
+	return &tex->base;
+}
+
 gs_android_external_texture_t *device_android_external_texture_create(gs_device_t *device, uint32_t width,
 								      uint32_t height)
 {
@@ -593,8 +617,10 @@ gs_android_external_texture_t *device_android_external_texture_create(gs_device_
 		return NULL;
 	}
 	struct external_texture *t = bzalloc(sizeof(*t));
+	t->device = device;
 	t->width = width;
 	t->height = height;
+	t->current_image = EGL_NO_IMAGE_KHR;
 	t->egl_display = egl_display;
 	t->create_image = create_image;
 	t->destroy_image = destroy_image;
@@ -622,6 +648,15 @@ gs_android_external_texture_t *device_android_external_texture_create(gs_device_
 	t->output = device_texture_create(device, width, height, GS_RGBA, 1, NULL, GS_RENDER_TARGET);
 	t->program = create_program(external_fragment);
 	if (!t->output || !t->program)
+		goto fail;
+	glGenTextures(1, &t->direct_tex);
+	glBindTexture(GL_TEXTURE_2D, t->direct_tex);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+	t->direct_view = create_direct_view(t);
+	if (!t->direct_tex || !t->direct_view)
 		goto fail;
 	t->transform = glGetUniformLocation(t->program, "transform");
 	t->image = glGetUniformLocation(t->program, "image");
@@ -866,6 +901,8 @@ bool device_android_external_texture_set_buffer(gs_android_external_texture_t *t
 		t->image_cache[slot].last_use = ++t->cache_tick;
 	}
 
+	t->current_image = image;
+
 	struct gl_state state;
 	save_state(&state);
 	drain_gl_errors();
@@ -883,11 +920,47 @@ bool device_android_external_texture_set_buffer(gs_android_external_texture_t *t
 	return ok;
 }
 
+/* 直采：把刚绑定的 EGLImage 挂到普通 2D 纹理上，返回可被基础 effect 直接采样的句柄。
+ * 跳过 OES→RGBA 的中转拷贝。调用方负责垂直翻转（base effect 的 sprite UV 约定不同）。 */
+gs_texture_t *device_android_external_texture_render_direct(gs_android_external_texture_t *texture,
+							    int acquire_fence_fd)
+{
+	struct external_texture *t = texture;
+	if (!t || !t->direct_tex || !t->direct_view || t->current_image == EGL_NO_IMAGE_KHR) {
+		if (acquire_fence_fd >= 0)
+			close(acquire_fence_fd);
+		return NULL;
+	}
+	if (!wait_acquire_fence(t, acquire_fence_fd))
+		return NULL;
+
+	struct gl_state state;
+	save_state(&state);
+	drain_gl_errors();
+	glBindTexture(GL_TEXTURE_2D, t->direct_tex);
+	glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, (GLeglImageOES)t->current_image);
+	const GLenum gl_err = glGetError();
+	restore_state(&state);
+	if (gl_err != GL_NO_ERROR) {
+		if (should_log_throttled(&t->render_gl_log)) {
+			blog(LOG_WARNING,
+			     "Android interop: direct 2D EGLImage bind GL error 0x%x (size=%ux%u count=%u)",
+			     (unsigned int)gl_err, t->width, t->height, t->render_gl_log.count);
+		}
+		return NULL;
+	}
+	return t->direct_view;
+}
+
 void device_android_external_texture_destroy(gs_android_external_texture_t *texture)
 {
 	struct external_texture *t = texture;
 	if (!t)
 		return;
+	if (t->direct_view)
+		gs_texture_destroy(t->direct_view);
+	if (t->direct_tex)
+		glDeleteTextures(1, &t->direct_tex);
 	for (size_t i = 0; i < EGL_IMAGE_CACHE_CAP; i++) {
 		if (t->image_cache[i].buffer) {
 			if (t->image_cache[i].image != EGL_NO_IMAGE_KHR && t->destroy_image &&
