@@ -1492,6 +1492,13 @@ gs_texture_t *gs_android_external_texture_render_fenced(gs_android_external_text
 										     release_fence_fd);
 }
 
+void gs_android_external_texture_set_direct(gs_android_external_texture_t *texture, bool direct)
+{
+	if (!texture || !gs_valid("gs_android_external_texture_set_direct"))
+		return;
+	thread_graphics->exports.device_android_external_texture_set_direct(texture, direct);
+}
+
 gs_texture_t *gs_android_external_texture_render_direct(gs_android_external_texture_t *texture,
 							int acquire_fence_fd)
 {
