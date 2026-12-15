@@ -170,7 +170,7 @@ void gs_texture_destroy(gs_texture_t *tex)
 		}
 	}
 
-	if (tex->texture)
+	if (tex->texture && !tex->borrowed)
 		gl_delete_textures(1, &tex->texture);
 
 	if (tex->fbo)
