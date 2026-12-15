@@ -334,6 +334,9 @@ EXPORT gs_texture_t *gs_android_external_texture_render_fenced(gs_android_extern
  * flipped relative to the OES render path. */
 EXPORT gs_texture_t *gs_android_external_texture_render_direct(gs_android_external_texture_t *texture,
 							int acquire_fence_fd);
+/* Direct mode: set_buffer() then binds the EGLImage only to a GL_TEXTURE_2D owned
+ * by the external texture (no OES binding), so render_direct() can return it. */
+EXPORT void gs_android_external_texture_set_direct(gs_android_external_texture_t *texture, bool direct);
 EXPORT bool gs_android_external_texture_set_buffer(gs_android_external_texture_t *texture, void *ahardware_buffer);
 EXPORT void gs_android_external_texture_destroy(gs_android_external_texture_t *texture);
 #endif
