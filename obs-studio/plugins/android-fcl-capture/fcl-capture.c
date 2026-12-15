@@ -571,6 +571,13 @@ static void fcl_capture_render(void *data, gs_effect_t *effect)
 	if (!c)
 		return;
 
+	const enum gs_color_space space = gs_get_color_space();
+	/* 与屏幕源一致：Android 合成结果按线性 sRGB 混合。 */
+	const bool prev_linear = gs_set_linear_srgb(space != GS_CS_SRGB);
+	gs_texture_t *out_tex = NULL;
+	uint32_t out_w = 0;
+	uint32_t out_h = 0;
+
 	poll_provider(c);
 
 	/* 零拷贝路径优先：直接把共享缓冲挂成外部纹理，像素不过 CPU。 */
@@ -626,46 +633,60 @@ static void fcl_capture_render(void *data, gs_effect_t *effect)
 		}
 		AHardwareBuffer_release(buf);
 		if (c->ahb_tex) {
-			/* 与屏幕源一致：用基础 effect 的 Draw 技术绘制（预乘 alpha 混合）。 */
-			gs_effect_t *draw = obs_get_base_effect(OBS_EFFECT_DEFAULT);
-			const bool scrgb = gs_get_color_space() == GS_CS_709_SCRGB;
-			const char *technique = scrgb ? "DrawMultiply" : "Draw";
-			if (scrgb)
-				gs_effect_set_float(gs_effect_get_param_by_name(draw, "multiplier"),
-						    obs_get_video_sdr_white_level() / 80.0f);
-			gs_blend_state_push();
-			gs_blend_function_separate(GS_BLEND_ONE, GS_BLEND_INVSRCALPHA, GS_BLEND_ONE,
-						   GS_BLEND_INVSRCALPHA);
-			while (gs_effect_loop(draw, technique))
-				obs_source_draw(c->ahb_tex, 0, 0, aw, ah, false);
-			gs_blend_state_pop();
-			return;
+			out_tex = c->ahb_tex;
+			out_w = aw;
+			out_h = ah;
 		}
 	}
 
-	pthread_mutex_lock(&g_shared.lock);
-	const uint32_t w = g_shared.width;
-	const uint32_t h = g_shared.height;
-	const bool fresh = g_shared.frame && g_shared.seq != c->rendered_seq && w && h;
+	if (!out_tex) {
+		pthread_mutex_lock(&g_shared.lock);
+		const uint32_t w = g_shared.width;
+		const uint32_t h = g_shared.height;
+		const bool fresh = g_shared.frame && g_shared.seq != c->rendered_seq && w && h;
 
-	if (fresh) {
-		if (!c->tex || gs_texture_get_width(c->tex) != w || gs_texture_get_height(c->tex) != h) {
-			if (c->tex)
-				gs_texture_destroy(c->tex);
-			/* 必须带 GS_DYNAMIC：后续帧走 gs_texture_set_image，
-			 * 静态纹理上该调用会失败（日志 "Texture is not dynamic"），
-			 * 表现就是画面冻结在创建时的第一帧。 */
-			const uint8_t *planes[1] = {g_shared.frame};
-			c->tex = gs_texture_create(w, h, GS_RGBA, 1, planes, GS_DYNAMIC);
-		} else {
-			gs_texture_set_image(c->tex, g_shared.frame, w * 4u, false);
+		if (fresh) {
+			if (!c->tex || gs_texture_get_width(c->tex) != w ||
+			    gs_texture_get_height(c->tex) != h) {
+				if (c->tex)
+					gs_texture_destroy(c->tex);
+				/* 必须带 GS_DYNAMIC：后续帧走 gs_texture_set_image，
+				 * 静态纹理上该调用会失败（日志 "Texture is not dynamic"），
+				 * 表现就是画面冻结在创建时的第一帧。 */
+				const uint8_t *planes[1] = {g_shared.frame};
+				c->tex = gs_texture_create(w, h, GS_RGBA, 1, planes, GS_DYNAMIC);
+			} else {
+				gs_texture_set_image(c->tex, g_shared.frame, w * 4u, false);
+			}
+			c->rendered_seq = g_shared.seq;
 		}
-		c->rendered_seq = g_shared.seq;
-	}
-	pthread_mutex_unlock(&g_shared.lock);
+		pthread_mutex_unlock(&g_shared.lock);
 
-	if (c->tex)
-		obs_source_draw(c->tex, 0, 0, 0, 0, false);
+		if (c->tex) {
+			out_tex = c->tex;
+			out_w = 0; /* 0 = 使用纹理自身尺寸 */
+			out_h = 0;
+		}
+	}
+
+	if (out_tex) {
+		/* 本源声明了 OBS_SOURCE_CUSTOM_DRAW，OBS 不会再替我们起 effect，
+		 * 必须自己走基础 effect 的 Draw 技术（预乘 alpha 混合）。 */
+		gs_effect_t *draw = obs_get_base_effect(OBS_EFFECT_DEFAULT);
+		const bool scrgb = space == GS_CS_709_SCRGB;
+		const char *technique = scrgb ? "DrawMultiply" : "Draw";
+		if (scrgb)
+			gs_effect_set_float(gs_effect_get_param_by_name(draw, "multiplier"),
+					    obs_get_video_sdr_white_level() / 80.0f);
+		gs_blend_state_push();
+		gs_blend_function_separate(GS_BLEND_ONE, GS_BLEND_INVSRCALPHA, GS_BLEND_ONE,
+					   GS_BLEND_INVSRCALPHA);
+		while (gs_effect_loop(draw, technique))
+			obs_source_draw(out_tex, 0, 0, out_w, out_h, false);
+		gs_blend_state_pop();
+	}
+
+	gs_set_linear_srgb(prev_linear);
 }
 
 static obs_properties_t *fcl_capture_properties(void *data)
@@ -684,7 +705,9 @@ static obs_properties_t *fcl_capture_properties(void *data)
 struct obs_source_info fcl_capture_info = {
 	.id = "android_fcl_capture",
 	.type = OBS_SOURCE_TYPE_INPUT,
-	.output_flags = OBS_SOURCE_VIDEO | OBS_SOURCE_SRGB,
+	/* 自定义绘制：不声明 CUSTOM_DRAW 时 OBS 会先替本源起默认 effect，
+	 * 内部再调 gs_effect_loop 会得到 “An effect is already active” 而画不出任何东西。 */
+	.output_flags = OBS_SOURCE_VIDEO | OBS_SOURCE_SRGB | OBS_SOURCE_CUSTOM_DRAW,
 	.get_name = fcl_capture_name,
 	.create = fcl_capture_create,
 	.update = fcl_capture_update,
