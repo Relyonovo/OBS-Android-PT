@@ -7,8 +7,9 @@ import android.database.Cursor;
 import android.hardware.HardwareBuffer;
 import android.net.Uri;
 import android.os.Bundle;
+import android.os.ParcelFileDescriptor;
 
-/** 接收 FCL 通过 Binder 传来的 AHardwareBuffer（零拷贝帧）。 */
+/** 接收 FCL 通过 Binder 传来的 AHardwareBuffer（零拷贝帧）与 GPU fence。 */
 public class FclCaptureProvider extends ContentProvider {
     @Override
     public boolean onCreate() {
@@ -19,10 +20,19 @@ public class FclCaptureProvider extends ContentProvider {
     public Bundle call(String method, String arg, Bundle extras) {
         if ("frame".equals(method) && extras != null) {
             extras.setClassLoader(getClass().getClassLoader());
-            Object obj = extras.getParcelable("buffer");
+            final Object obj = extras.getParcelable("buffer");
+            final Object fobj = extras.getParcelable("fence");
+            final ParcelFileDescriptor fence = (fobj instanceof ParcelFileDescriptor)
+                    ? (ParcelFileDescriptor) fobj
+                    : null;
             if (obj instanceof HardwareBuffer) {
                 FclCaptureHost.submit((HardwareBuffer) obj, extras.getInt("width"),
-                        extras.getInt("height"));
+                        extras.getInt("height"), fence);
+            } else if (fence != null) {
+                try {
+                    fence.close();
+                } catch (Throwable ignored) {
+                }
             }
         }
         return null;
