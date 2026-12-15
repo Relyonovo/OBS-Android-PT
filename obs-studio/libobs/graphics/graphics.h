@@ -327,6 +327,13 @@ EXPORT gs_texture_t *gs_android_external_texture_render_fenced(gs_android_extern
 /* Reader mode: bind an AHardwareBuffer (an EGLImage is created and sampled on
  * the GPU, no pixel copy). The buffer must stay valid until the next call; the
  * previous image is released here, one frame after its last use. */
+/* Experimental: bind the last-set AHardwareBuffer directly as GL_TEXTURE_2D and
+ * return a borrowed texture view for the base effect, skipping the OES->RGBA
+ * intermediate copy. Takes ownership of acquire_fence_fd (>= 0) on all paths.
+ * The returned texture belongs to the external-texture handle and is vertically
+ * flipped relative to the OES render path. */
+EXPORT gs_texture_t *gs_android_external_texture_render_direct(gs_android_external_texture_t *texture,
+							int acquire_fence_fd);
 EXPORT bool gs_android_external_texture_set_buffer(gs_android_external_texture_t *texture, void *ahardware_buffer);
 EXPORT void gs_android_external_texture_destroy(gs_android_external_texture_t *texture);
 #endif
