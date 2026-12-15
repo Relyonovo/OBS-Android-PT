@@ -116,6 +116,16 @@ OBSBasicControls::OBSBasicControls(OBSBasic *main) : QFrame(nullptr), ui(new Ui:
 				});
 			});
 	}
+	/* 预览开关：桌面端「关闭预览」只在右键菜单/快捷键里，Android 的 ☰ 菜单里没有入口。
+	 * 关掉预览只省显示那边的绘制（编码/输出照常），预览区域会切成「开启预览」那一块。 */
+	androidMenu->addSeparator();
+	QAction *previewToggle = androidMenu->addAction(QTStr("Basic.Main.Preview.Disable"));
+	connect(previewToggle, &QAction::triggered, menuButton, [main]() { main->TogglePreview(); });
+	connect(androidMenu, &QMenu::aboutToShow, menuButton, [main, previewToggle]() {
+		previewToggle->setText(main->IsPreviewEnabled() ? QTStr("Basic.Main.Preview.Disable")
+								 : QTStr("Basic.Main.PreviewConextMenu.Enable"));
+	});
+
 	menuButton->setMenu(androidMenu);
 	ui->buttonsVLayout->insertWidget(0, menuButton);
 	blog(LOG_INFO, "OBSBasicControls: 菜单入口初始化完成（菜单栏 %d 项 -> 子菜单 %d 项）",
