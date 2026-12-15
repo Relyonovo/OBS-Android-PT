@@ -1492,6 +1492,18 @@ gs_texture_t *gs_android_external_texture_render_fenced(gs_android_external_text
 										     release_fence_fd);
 }
 
+gs_texture_t *gs_android_external_texture_render_direct(gs_android_external_texture_t *texture,
+							int acquire_fence_fd)
+{
+	if (!texture || !gs_valid("gs_android_external_texture_render_direct")) {
+		if (acquire_fence_fd >= 0)
+			close(acquire_fence_fd);
+		return NULL;
+	}
+	return thread_graphics->exports.device_android_external_texture_render_direct(texture,
+										   acquire_fence_fd);
+}
+
 bool gs_android_external_texture_set_buffer(gs_android_external_texture_t *texture, void *ahardware_buffer)
 {
 	if (!texture || !ahardware_buffer || !gs_valid("gs_android_external_texture_set_buffer"))
