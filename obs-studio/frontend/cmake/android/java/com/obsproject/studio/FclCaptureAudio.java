@@ -5,6 +5,8 @@
  */
 package com.obsproject.studio;
 
+import android.content.Context;
+import android.content.pm.ApplicationInfo;
 import android.media.AudioAttributes;
 import android.media.AudioFormat;
 import android.media.AudioManager;
@@ -87,14 +89,37 @@ public final class FclCaptureAudio {
         }
         AudioRecord rec = null;
         try {
-            /* 一条规则都不加是建不起来的（Cannot build AudioMixingRule with no rules）；
-             * MEDIA / GAME / UNKNOWN 是系统允许内录的三类 usage 上限。 */
-            final AudioPlaybackCaptureConfiguration capCfg = new AudioPlaybackCaptureConfiguration.Builder(
-                                                               projection)
-                                                               .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
-                                                               .addMatchingUsage(AudioAttributes.USAGE_GAME)
-                                                               .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
-                                                               .build();
+            /* 一条规则都不加是建不起来的（Cannot build AudioMixingRule with no rules）。
+             * 想「只采 FCL 一个 App」就只加 UID 规则：AudioMixingRule 的 match 规则是「任一命中
+             * 即可」，usage 规则会把别的 App 一起放进来，所以有 UID 时不能混 usage 规则。
+             * 找不到 FCL 包名时才退回旧行为：按 MEDIA / GAME / UNKNOWN 采全部。 */
+            final AudioPlaybackCaptureConfiguration.Builder capBuilder =
+                new AudioPlaybackCaptureConfiguration.Builder(projection);
+            final Context appCtx = ObsProjectionHost.getAppContext();
+            final String[] fclPackages = { "com.tungsten.fcl.debug", "com.tungsten.fcl",
+                                           "com.tungsten.fclc", "com.tungsten.fcl.obspt" };
+            final StringBuilder uidList = new StringBuilder();
+            if (appCtx != null) {
+                for (final String pkg : fclPackages) {
+                    try {
+                        final ApplicationInfo info = appCtx.getPackageManager().getApplicationInfo(pkg, 0);
+                        if (info != null && info.uid > 0) {
+                            capBuilder.addMatchingUid(info.uid);
+                            uidList.append(uidList.length() > 0 ? "," : "").append(pkg).append("=").append(info.uid);
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+            if (uidList.length() > 0) {
+                ObsProjectionHost.recordAction("内录只采 FCL 的音：" + uidList);
+            } else {
+                capBuilder.addMatchingUsage(AudioAttributes.USAGE_MEDIA)
+                    .addMatchingUsage(AudioAttributes.USAGE_GAME)
+                    .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN);
+                ObsProjectionHost.recordAction("内录未找到 FCL 包名，按 usage（MEDIA/GAME/UNKNOWN）采全部");
+            }
+            final AudioPlaybackCaptureConfiguration capCfg = capBuilder.build();
 
             int rate = AudioTrack.getNativeOutputSampleRate(AudioManager.USE_DEFAULT_STREAM_TYPE);
             if (rate <= 0)
