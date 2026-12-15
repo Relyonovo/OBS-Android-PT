@@ -409,7 +409,7 @@ struct external_texture {
 	bool direct_mode;
 	GLuint direct_probe_tex;
 	GLuint direct_probe_fbo;
-	bool direct_probe_done;
+	uint32_t direct_frames;
 	uint32_t width, height;
 	/* Set only when frames arrive as AHardwareBuffers (reader mode). */
 	EGLDisplay egl_display;
@@ -937,6 +937,34 @@ void device_android_external_texture_set_direct(gs_android_external_texture_t *t
 		t->direct_mode = direct;
 }
 
+/* 一次性诊断：把 direct_tex 当 read 源拷 1 个像素到普通 1x1 纹理再读回，
+ * 区分「2D 纹理里就是黑的」还是「内容有、只是基础 effect 采样黑」。 */
+static void probe_direct_2d(struct external_texture *t, uint32_t frame)
+{
+	if (!t->direct_probe_tex) {
+		glGenTextures(1, &t->direct_probe_tex);
+		glBindTexture(GL_TEXTURE_2D, t->direct_probe_tex);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+		glGenFramebuffers(1, &t->direct_probe_fbo);
+		glBindFramebuffer(GL_FRAMEBUFFER, t->direct_probe_fbo);
+		glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
+				       t->direct_probe_tex, 0);
+	}
+	glBindFramebuffer(GL_FRAMEBUFFER, t->fbo);
+	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t->direct_tex, 0);
+	glBindTexture(GL_TEXTURE_2D, t->direct_probe_tex);
+	glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, t->width / 2, t->height / 2, 1, 1);
+	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t->output->texture, 0);
+	glBindFramebuffer(GL_FRAMEBUFFER, t->direct_probe_fbo);
+	unsigned char px[4] = {0, 0, 0, 0};
+	glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+	const GLenum perr = glGetError();
+	blog(LOG_INFO, "Android interop: direct 2D probe frame=%u RGBA=%u,%u,%u,%u err=0x%x", frame, px[0],
+	     px[1], px[2], px[3], (unsigned int)perr);
+}
+
 /* 直采：把刚绑定的 EGLImage 挂到普通 2D 纹理上，返回可被基础 effect 直接采样的句柄。
  * 跳过 OES→RGBA 的中转拷贝。调用方负责垂直翻转（base effect 的 sprite UV 约定不同）。 */
 gs_texture_t *device_android_external_texture_render_direct(gs_android_external_texture_t *texture,
@@ -957,35 +985,10 @@ gs_texture_t *device_android_external_texture_render_direct(gs_android_external_
 	glBindTexture(GL_TEXTURE_2D, t->direct_tex);
 	glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, (GLeglImageOES)t->current_image);
 	const GLenum gl_err = glGetError();
-	if (!t->direct_probe_done) {
-		/* 一次性诊断：把 direct_tex 当 read 源拷 1 个像素到普通 1x1 纹理再读回，
-		 * 区分「2D 纹理里就是黑的」还是「内容有、只是基础 effect 采样黑」。 */
-		t->direct_probe_done = true;
-		if (!t->direct_probe_tex) {
-			glGenTextures(1, &t->direct_probe_tex);
-			glBindTexture(GL_TEXTURE_2D, t->direct_probe_tex);
-			glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
-			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-			glGenFramebuffers(1, &t->direct_probe_fbo);
-			glBindFramebuffer(GL_FRAMEBUFFER, t->direct_probe_fbo);
-			glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
-					       t->direct_probe_tex, 0);
-		}
-		glBindFramebuffer(GL_FRAMEBUFFER, t->fbo);
-		glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t->direct_tex,
-				       0);
-		glBindTexture(GL_TEXTURE_2D, t->direct_probe_tex);
-		glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, t->width / 2, t->height / 2, 1, 1);
-		glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
-				       t->output->texture, 0);
-		glBindFramebuffer(GL_FRAMEBUFFER, t->direct_probe_fbo);
-		unsigned char px[4] = {0, 0, 0, 0};
-		glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
-		const GLenum perr = glGetError();
-		blog(LOG_INFO, "Android interop: direct 2D probe RGBA=%u,%u,%u,%u err=0x%x",
-		     px[0], px[1], px[2], px[3], (unsigned int)perr);
-	}
+	t->direct_frames++;
+	if (t->direct_frames == 1 || t->direct_frames == 60 || t->direct_frames == 180 ||
+	    t->direct_frames == 600 || t->direct_frames == 1500)
+		probe_direct_2d(t, t->direct_frames);
 	restore_state(&state);
 	if (gl_err != GL_NO_ERROR) {
 		if (should_log_throttled(&t->render_gl_log)) {
@@ -1007,6 +1010,10 @@ void device_android_external_texture_destroy(gs_android_external_texture_t *text
 		gs_texture_destroy(t->direct_view);
 	if (t->direct_tex)
 		glDeleteTextures(1, &t->direct_tex);
+	if (t->direct_probe_fbo)
+		glDeleteFramebuffers(1, &t->direct_probe_fbo);
+	if (t->direct_probe_tex)
+		glDeleteTextures(1, &t->direct_probe_tex);
 	for (size_t i = 0; i < EGL_IMAGE_CACHE_CAP; i++) {
 		if (t->image_cache[i].buffer) {
 			if (t->image_cache[i].image != EGL_NO_IMAGE_KHR && t->destroy_image &&
