@@ -975,9 +975,11 @@ private slots:
 	void on_previewDisabledWidget_customContextMenuRequested();
 
 	void EnablePreviewDisplay(bool enable);
-	void TogglePreview();
 
 public:
+	void TogglePreview();
+	inline bool IsPreviewEnabled() const { return previewEnabled; }
+
 	void addSnapGuide(SnapGuide guide);
 	inline void GetDisplayRect(int &x, int &y, int &cx, int &cy)
 	{
