@@ -428,7 +428,7 @@ static void *fcl_capture_create(obs_data_t *settings, obs_source_t *source)
 	obs_data_set_default_int(settings, "fps", FCL_DEFAULT_FPS);
 	obs_data_set_default_int(settings, "max_width", FCL_DEFAULT_MAX_WIDTH);
 	obs_data_set_default_bool(settings, "audio", true);
-	obs_data_set_default_bool(settings, "direct", false);
+	obs_data_set_default_bool(settings, "direct", true);
 	obs_data_set_default_bool(settings, "direct_flip", true);
 	g_shared.fps = (int)clamp_fps((int)obs_data_get_int(settings, "fps"));
 	g_shared.max_width = clamp_width((int)obs_data_get_int(settings, "max_width"));
@@ -463,10 +463,8 @@ static void fcl_capture_update(void *data, obs_data_t *settings)
 	if (changed)
 		blog(LOG_INFO, "[FCL 游戏源] 采集参数改为 %d fps / %d 宽", fps, width);
 	if (c) {
-		const bool new_direct = obs_data_get_bool(settings, "direct");
-		if (new_direct != c->direct)
-			blog(LOG_INFO, "[FCL 游戏源] 直采：%s", new_direct ? "开" : "关");
-		c->direct = new_direct;
+		c->direct = obs_data_get_bool(settings, "direct");
+		c->direct_flip = obs_data_get_bool(settings, "direct_flip");
 		c->direct_flip = obs_data_get_bool(settings, "direct_flip");
 		const bool audio = obs_data_get_bool(settings, "audio");
 		if (audio != c->audio_enabled) {
@@ -1055,14 +1053,8 @@ static void fcl_capture_render(void *data, gs_effect_t *effect)
 						blog(LOG_WARNING, "[FCL 游戏源] 外部纹理 render 返回 NULL");
 					}
 				}
-				if (c->ahb_tex) {
-					static bool direct_ok_logged;
-					if (c->direct && !direct_ok_logged) {
-						direct_ok_logged = true;
-						blog(LOG_INFO, "[FCL 游戏源] 直采已生效（%ux%u）", aw, ah);
-					}
+				if (c->ahb_tex)
 					c->zero_copy_frames++;
-				}
 				c->rendered_ahb_seq = aseq;
 			} else {
 				static bool ext_fail_logged;
