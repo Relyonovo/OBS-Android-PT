@@ -95,7 +95,17 @@ public final class ObsProjectionHost {
      * ctx 用 applicationContext 也够（不像 requestCamera 非要 Activity，因为这里不是
      * requestPermissions），所以补了 NEW_TASK。
      */
+    private static Context appContext;
+
+    /** 最近一次拿到的 applicationContext（FclCaptureAudio 用它查 FCL 的 uid）。 */
+    public static Context getAppContext()
+    {
+        return appContext;
+    }
+
     public static synchronized int requestConsent(Context ctx) {
+        if (ctx != null)
+            appContext = ctx.getApplicationContext();
         if (projection != null) {
             lastAction = "已持有 MediaProjection 授权，无需重复请求";
             Log.i(TAG, lastAction);
