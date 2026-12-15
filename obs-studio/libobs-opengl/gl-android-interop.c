@@ -407,6 +407,9 @@ struct external_texture {
 	EGLImageKHR current_image;
 	gs_device_t *device;
 	bool direct_mode;
+	GLuint direct_probe_tex;
+	GLuint direct_probe_fbo;
+	bool direct_probe_done;
 	uint32_t width, height;
 	/* Set only when frames arrive as AHardwareBuffers (reader mode). */
 	EGLDisplay egl_display;
@@ -954,6 +957,35 @@ gs_texture_t *device_android_external_texture_render_direct(gs_android_external_
 	glBindTexture(GL_TEXTURE_2D, t->direct_tex);
 	glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, (GLeglImageOES)t->current_image);
 	const GLenum gl_err = glGetError();
+	if (!t->direct_probe_done) {
+		/* 一次性诊断：把 direct_tex 当 read 源拷 1 个像素到普通 1x1 纹理再读回，
+		 * 区分「2D 纹理里就是黑的」还是「内容有、只是基础 effect 采样黑」。 */
+		t->direct_probe_done = true;
+		if (!t->direct_probe_tex) {
+			glGenTextures(1, &t->direct_probe_tex);
+			glBindTexture(GL_TEXTURE_2D, t->direct_probe_tex);
+			glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+			glGenFramebuffers(1, &t->direct_probe_fbo);
+			glBindFramebuffer(GL_FRAMEBUFFER, t->direct_probe_fbo);
+			glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
+					       t->direct_probe_tex, 0);
+		}
+		glBindFramebuffer(GL_FRAMEBUFFER, t->fbo);
+		glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t->direct_tex,
+				       0);
+		glBindTexture(GL_TEXTURE_2D, t->direct_probe_tex);
+		glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, t->width / 2, t->height / 2, 1, 1);
+		glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
+				       t->output->texture, 0);
+		glBindFramebuffer(GL_FRAMEBUFFER, t->direct_probe_fbo);
+		unsigned char px[4] = {0, 0, 0, 0};
+		glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+		const GLenum perr = glGetError();
+		blog(LOG_INFO, "Android interop: direct 2D probe RGBA=%u,%u,%u,%u err=0x%x",
+		     px[0], px[1], px[2], px[3], (unsigned int)perr);
+	}
 	restore_state(&state);
 	if (gl_err != GL_NO_ERROR) {
 		if (should_log_throttled(&t->render_gl_log)) {
