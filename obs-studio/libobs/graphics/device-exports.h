@@ -46,6 +46,7 @@ EXPORT uint32_t device_android_external_texture_get_id(gs_android_external_textu
 EXPORT gs_texture_t *device_android_external_texture_render(gs_android_external_texture_t *, const float *);
 EXPORT gs_texture_t *device_android_external_texture_render_fenced(gs_android_external_texture_t *, const float *, int,
 								   int *);
+EXPORT gs_texture_t *device_android_external_texture_render_direct(gs_android_external_texture_t *, int);
 EXPORT bool device_android_external_texture_set_buffer(gs_android_external_texture_t *, void *ahardware_buffer);
 EXPORT void device_android_external_texture_destroy(gs_android_external_texture_t *);
 #endif
