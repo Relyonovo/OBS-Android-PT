@@ -674,6 +674,8 @@ struct gs_texture {
 	bool is_render_target;
 	bool is_dummy;
 	bool gen_mipmaps;
+	/* Backend owns the GL texture (EGLImage view); do not delete it in gs_texture_destroy. */
+	bool borrowed;
 
 	gs_samplerstate_t *cur_sampler;
 	struct fbo_info *fbo;
