@@ -985,6 +985,14 @@ gs_texture_t *device_android_external_texture_render_direct(gs_android_external_
 	glBindTexture(GL_TEXTURE_2D, t->direct_tex);
 	glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, (GLeglImageOES)t->current_image);
 	const GLenum gl_err = glGetError();
+	/* 绑 EGLImage 可能把纹理参数重置为默认值（默认 min filter 是 mipmap 滤波器），
+	 * 而这张纹理只有 level 0、没有 mipmap → 纹理不完整 → 采样全黑。
+	 * 所以每次绑完都把采样参数设回 LINEAR/CLAMP，并限制 MAX_LEVEL=0。 */
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
 	t->direct_frames++;
 	if (t->direct_frames == 1 || t->direct_frames == 60 || t->direct_frames == 180 ||
 	    t->direct_frames == 600 || t->direct_frames == 1500)
