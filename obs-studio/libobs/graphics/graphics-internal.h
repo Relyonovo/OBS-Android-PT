@@ -38,6 +38,7 @@ struct gs_exports {
 	gs_texture_t *(*device_android_external_texture_render_fenced)(gs_android_external_texture_t *, const float *,
 									 int, int *);
 	gs_texture_t *(*device_android_external_texture_render_direct)(gs_android_external_texture_t *, int);
+	void (*device_android_external_texture_set_direct)(gs_android_external_texture_t *, bool);
 	bool (*device_android_external_texture_set_buffer)(gs_android_external_texture_t *, void *);
 	void (*device_android_external_texture_destroy)(gs_android_external_texture_t *);
 #endif
