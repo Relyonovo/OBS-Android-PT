@@ -463,7 +463,10 @@ static void fcl_capture_update(void *data, obs_data_t *settings)
 	if (changed)
 		blog(LOG_INFO, "[FCL 游戏源] 采集参数改为 %d fps / %d 宽", fps, width);
 	if (c) {
-		c->direct = obs_data_get_bool(settings, "direct");
+		const bool new_direct = obs_data_get_bool(settings, "direct");
+		if (new_direct != c->direct)
+			blog(LOG_INFO, "[FCL 游戏源] 直采：%s", new_direct ? "开" : "关");
+		c->direct = new_direct;
 		c->direct_flip = obs_data_get_bool(settings, "direct_flip");
 		const bool audio = obs_data_get_bool(settings, "audio");
 		if (audio != c->audio_enabled) {
@@ -1052,8 +1055,14 @@ static void fcl_capture_render(void *data, gs_effect_t *effect)
 						blog(LOG_WARNING, "[FCL 游戏源] 外部纹理 render 返回 NULL");
 					}
 				}
-				if (c->ahb_tex)
+				if (c->ahb_tex) {
+					static bool direct_ok_logged;
+					if (c->direct && !direct_ok_logged) {
+						direct_ok_logged = true;
+						blog(LOG_INFO, "[FCL 游戏源] 直采已生效（%ux%u）", aw, ah);
+					}
 					c->zero_copy_frames++;
+				}
 				c->rendered_ahb_seq = aseq;
 			} else {
 				static bool ext_fail_logged;
