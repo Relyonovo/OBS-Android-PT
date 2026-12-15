@@ -406,6 +406,7 @@ struct external_texture {
 	gs_texture_t *direct_view;
 	EGLImageKHR current_image;
 	gs_device_t *device;
+	bool direct_mode;
 	uint32_t width, height;
 	/* Set only when frames arrive as AHardwareBuffers (reader mode). */
 	EGLDisplay egl_display;
@@ -903,6 +904,12 @@ bool device_android_external_texture_set_buffer(gs_android_external_texture_t *t
 
 	t->current_image = image;
 
+	/* Direct mode: render_direct() binds the image to GL_TEXTURE_2D itself; do not
+	 * also attach it to the OES texture (some drivers reject the same image in two
+	 * texture objects / targets). */
+	if (t->direct_mode)
+		return true;
+
 	struct gl_state state;
 	save_state(&state);
 	drain_gl_errors();
@@ -918,6 +925,13 @@ bool device_android_external_texture_set_buffer(gs_android_external_texture_t *t
 		}
 	}
 	return ok;
+}
+
+void device_android_external_texture_set_direct(gs_android_external_texture_t *texture, bool direct)
+{
+	struct external_texture *t = texture;
+	if (t)
+		t->direct_mode = direct;
 }
 
 /* 直采：把刚绑定的 EGLImage 挂到普通 2D 纹理上，返回可被基础 effect 直接采样的句柄。
