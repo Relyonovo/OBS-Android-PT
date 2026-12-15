@@ -1006,6 +1006,7 @@ static void fcl_capture_render(void *data, gs_effect_t *effect)
 			}
 			if (c->ext) {
 				const float transform[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+				gs_android_external_texture_set_direct(c->ext, c->direct);
 				const bool set_ok = gs_android_external_texture_set_buffer(c->ext, buf);
 				if (!set_ok) {
 					static bool set_fail_logged;
@@ -1017,12 +1018,28 @@ static void fcl_capture_render(void *data, gs_effect_t *effect)
 				const int fence_fd = c->pending_fence;
 				c->pending_fence = -1;
 				if (set_ok) {
-					if (c->direct)
+					if (c->direct) {
 						c->ahb_tex = gs_android_external_texture_render_direct(
 							c->ext, fence_fd);
-					else
+						if (!c->ahb_tex) {
+							/* 直采失败（见 Android interop 的 GL 错误日志）：
+							 * 本次会话退回 OES 路径，下一帧起照常出画面。 */
+							static bool direct_fail_logged;
+							if (!direct_fail_logged) {
+								direct_fail_logged = true;
+								blog(LOG_WARNING,
+								     "[FCL 游戏源] 直采失败，已退回 OES 路径");
+							}
+							c->direct = false;
+							gs_android_external_texture_set_direct(c->ext, false);
+							if (gs_android_external_texture_set_buffer(c->ext, buf))
+								c->ahb_tex = gs_android_external_texture_render_fenced(
+									c->ext, transform, -1, NULL);
+						}
+					} else {
 						c->ahb_tex = gs_android_external_texture_render_fenced(
 							c->ext, transform, fence_fd, NULL);
+					}
 				} else {
 					c->ahb_tex = NULL;
 					if (fence_fd >= 0)
