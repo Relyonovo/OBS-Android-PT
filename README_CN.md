@@ -1,3 +1,5 @@
+> ⚠️ **声明**：本文档由 AI 生成，未经人工审查。
+
 <div align="center">
 
   <p align="center">
