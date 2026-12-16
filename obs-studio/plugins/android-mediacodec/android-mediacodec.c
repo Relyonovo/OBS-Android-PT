@@ -590,6 +590,9 @@ static void defaults(obs_data_t *s)
 	obs_data_set_default_int(s, "keyint_sec", 2);
 	obs_data_set_default_int(s, "rate_mode", 2);
 	obs_data_set_default_int(s, "hardware_quality", 0);
+	/* 实验项：绕开 GPU 输入 Surface 改用 CPU ByteBuffer；以及 H.264 profile 覆盖 */
+	obs_data_set_default_bool(s, "cpu_input", false);
+	obs_data_set_default_int(s, "h264_profile", 0);
 }
 static bool mode_modified(obs_properties_t *p, obs_property_t *property, obs_data_t *s)
 {
@@ -624,6 +627,16 @@ static obs_properties_t *properties(void *data, void *type_data)
 	obs_property_set_long_description(quality, "CQ uses the device quality range; CBR/VBR use its complexity range. Explicit levels require an adjustable range on a compatible hardware encoder; otherwise starting output fails. Higher complexity may reduce performance.");
 	obs_properties_add_int(p, "bitrate", obs_module_text("Bitrate"), 100, 100000, 100);
 	obs_properties_add_int(p, "keyint_sec", obs_module_text("KeyframeInterval"), 1, 10, 1);
+	obs_property_t *input = obs_properties_add_list(p, "cpu_input", "Input (experimental)", OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_BOOL);
+	obs_property_list_add_bool(input, "Auto (Surface)", false);
+	obs_property_list_add_bool(input, "CPU ByteBuffer (YUV)", true);
+	if (strcmp(spec->codec, "h264") == 0) {
+		obs_property_t *prof = obs_properties_add_list(p, "h264_profile", "H.264 profile", OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
+		obs_property_list_add_int(prof, "Auto (encoder default)", 0);
+		obs_property_list_add_int(prof, "Baseline", 1);
+		obs_property_list_add_int(prof, "Main", 2);
+		obs_property_list_add_int(prof, "High", 8);
+	}
 	return p;
 }
 static bool signal_end_of_input(struct encoder *e)
@@ -1146,6 +1159,11 @@ static void *create(obs_data_t *s, obs_encoder_t *obs)
 	}
 	e->colorspace = actual->colorspace;
 	e->profile = e->format->p010 ? obs_android_hevc_main10_profile(color_cfg.pq) : e->format->profile;
+	if (!e->format->p010 && strcmp(e->format->codec, "h264") == 0) {
+		const int64_t profile_override = obs_data_get_int(s, "h264_profile");
+		if (profile_override > 0)
+			e->profile = (int)profile_override;
+	}
 	e->color_standard = color_cfg.color_standard;
 	e->color_transfer = color_cfg.color_transfer;
 	e->color_range = color_cfg.color_range;
@@ -1197,7 +1215,8 @@ static void *create(obs_data_t *s, obs_encoder_t *obs)
 	if (e->format->p010) {
 		try_start_candidates(e, w, h, query_num, keyint, (int)quality, false);
 	} else {
-		const bool try_surface = (obs_encoder_get_caps(obs) & OBS_ENCODER_CAP_PASS_TEXTURE) != 0;
+		const bool prefer_raw = obs_data_get_bool(s, "cpu_input");
+		const bool try_surface = !prefer_raw && (obs_encoder_get_caps(obs) & OBS_ENCODER_CAP_PASS_TEXTURE) != 0;
 		bool surface_range_rejected = false;
 		if (try_surface) {
 			try_start_candidates(e, w, h, query_num, keyint, (int)quality, false);
@@ -1212,8 +1231,9 @@ static void *create(obs_data_t *s, obs_encoder_t *obs)
 			if (try_start_candidates(e, w, h, query_num, keyint, (int)quality, true)) {
 				obs_encoder_fallback_to_raw(obs);
 				mc_log(LOG_INFO,
-				       "[android-mediacodec] session=%llu event=bytebuffer-fallback codec=%s input=%s color_range=%d",
-				       (unsigned long long)e->session_id, e->format->codec,
+				       "[android-mediacodec] session=%llu event=%s codec=%s input=%s color_range=%d",
+				       (unsigned long long)e->session_id,
+				       prefer_raw ? "bytebuffer-input" : "bytebuffer-fallback", e->format->codec,
 				       input_mode_label(e->input_mode), e->color_range);
 			} else if (surface_range_rejected && !e->range_rejected) {
 				e->range_rejected = true;
